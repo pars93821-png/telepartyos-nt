@@ -92,18 +92,18 @@ os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
 os.makedirs(os.path.dirname(LOG_PATH) or ".", exist_ok=True)
 
 # Arama API'si ayarları: ortak hız limiti, timeout, retry ve concurrency.
-API_CONNECT_TIMEOUT = max(2.0, float(os.environ.get("API_CONNECT_TIMEOUT", "5")))
-API_TIMEOUT = max(10.0, float(os.environ.get("API_TIMEOUT", "45")))
-API_TOTAL_TIMEOUT = max(30.0, min(300.0, float(os.environ.get("API_TOTAL_TIMEOUT", "180"))))
-API_RETRIES = max(0, min(4, int(os.environ.get("API_RETRIES", "2"))))
-API_MIN_INTERVAL = max(0.2, float(os.environ.get("API_MIN_INTERVAL", "1.0")))
-API_MAX_CONCURRENT = max(1, min(8, int(os.environ.get("API_MAX_CONCURRENT", "3"))))
-API_BACKOFF_BASE = max(0.5, float(os.environ.get("API_BACKOFF_BASE", "2")))
-API_BACKOFF_MAX = max(API_BACKOFF_BASE, float(os.environ.get("API_BACKOFF_MAX", "30")))
-API_POLL_INTERVAL = max(1.0, float(os.environ.get("API_POLL_INTERVAL", "3")))
+API_CONNECT_TIMEOUT = max(2.0, float(os.environ.get("API_CONNECT_TIMEOUT", "15")))
+API_TIMEOUT = max(10.0, float(os.environ.get("API_TIMEOUT", "90")))
+API_TOTAL_TIMEOUT = max(30.0, min(300.0, float(os.environ.get("API_TOTAL_TIMEOUT", "300"))))
+API_RETRIES = max(0, min(4, int(os.environ.get("API_RETRIES", "4"))))
+API_MIN_INTERVAL = max(0.2, float(os.environ.get("API_MIN_INTERVAL", "3.0")))
+API_MAX_CONCURRENT = max(1, min(8, int(os.environ.get("API_MAX_CONCURRENT", "1"))))
+API_BACKOFF_BASE = max(0.5, float(os.environ.get("API_BACKOFF_BASE", "5")))
+API_BACKOFF_MAX = max(API_BACKOFF_BASE, float(os.environ.get("API_BACKOFF_MAX", "60")))
+API_POLL_INTERVAL = max(1.0, float(os.environ.get("API_POLL_INTERVAL", "5")))
 API_POLL_MAX_WAIT = max(
     API_POLL_INTERVAL,
-    min(240.0, float(os.environ.get("API_POLL_MAX_WAIT", "120"))),
+    min(240.0, float(os.environ.get("API_POLL_MAX_WAIT", "240"))),
 )
 MAX_QUERY_LENGTH = max(32, min(1000, int(os.environ.get("MAX_QUERY_LENGTH", "200"))))
 
@@ -818,13 +818,16 @@ def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT
 
     for attempt in range(1, retries + 2):
         try:
-            if kind in (None, "telegram"):
+            if kind is None:
                 data = _resolve_pending(
                     _decode_api_response(
                         _api_get(f"{SEARCH_API_URL}/lookup", {"query": q}, timeout)
                     )
                 )
             else:
+                # Arama sağlayıcısının güncel endpoint'i explicit türlerde
+                # (Telegram dahil) /v1/lookup'tur. Eski /lookup endpoint'i
+                # Telegram sorgularında 500 "no free sessions" döndürebiliyor.
                 data = _resolve_pending(
                     _decode_api_response(
                         _api_get(
@@ -843,7 +846,7 @@ def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT
                 )
                 # Eski endpoint yalnızca yeni endpoint boş dönerse denenir;
                 # her sorguda iki istek atıp API'yi gereksiz zorlamaz.
-                if not has_data and not data.get("_fatal"):
+                if kind != "telegram" and not has_data and not data.get("_fatal"):
                     data = _resolve_pending(
                         _decode_api_response(
                             _api_get(
