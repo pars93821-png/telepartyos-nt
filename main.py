@@ -19,7 +19,7 @@ from functools import wraps
 from logging.handlers import RotatingFileHandler
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from datetime import datetime, date, timedelta
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 import requests
 import telebot
@@ -79,6 +79,58 @@ FREE_DAILY = 0
 ADMIN_NOTIFY_EVERY = 30
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "TeleStalkZERO_bot")
 CONTACT_ADMIN = os.environ.get("CONTACT_ADMIN", "@hackledin")
+
+# Telegram Stars ile satılan dijital sorgu hakları.
+# 20 paket fiyatı kullanıcı isteğindeki 105 ⭐ olarak sabitlendi; diğer
+# paketlerde ruble rakamları aynı yıldız tutarı olarak kullanılır.
+STAR_CURRENCY = "XTR"
+STAR_SUBSCRIPTION_PERIOD = 30 * 24 * 60 * 60
+STAR_OFFERS = {
+    "pack_20": {
+        "kind": "pack",
+        "title": "20 Sorgu Hakkı",
+        "description": "20 arama hakkı — 1 hak = 1 sorgu",
+        "credits": 20,
+        "stars": 105,
+    },
+    "pack_50": {
+        "kind": "pack",
+        "title": "50 Sorgu Hakkı",
+        "description": "50 arama hakkı — 1 hak = 1 sorgu",
+        "credits": 50,
+        "stars": 250,
+    },
+    "pack_100": {
+        "kind": "pack",
+        "title": "100 Sorgu Hakkı",
+        "description": "100 arama hakkı — 1 hak = 1 sorgu",
+        "credits": 100,
+        "stars": 500,
+    },
+    "pack_500": {
+        "kind": "pack",
+        "title": "500 Sorgu Hakkı",
+        "description": "500 arama hakkı — 1 hak = 1 sorgu",
+        "credits": 500,
+        "stars": 2000,
+    },
+    "pack_1000": {
+        "kind": "pack",
+        "title": "1000 Sorgu Hakkı",
+        "description": "1000 arama hakkı — en uygun paket",
+        "credits": 1000,
+        "stars": 3000,
+    },
+    "sub_30": {
+        "kind": "subscription",
+        "title": "30 Günlük Abonelik",
+        "description": "30 gün boyunca günde 25 sorgu — ayda 750 sorgu",
+        "credits": 0,
+        "stars": 1100,
+        "days": 30,
+        "day_limit": 25,
+    },
+}
 
 RAILWAY_VOLUME_PATH = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
 DATA_ROOT = RAILWAY_VOLUME_PATH or os.environ.get("CYBERINTEL_DATA_DIR", ".")
@@ -245,6 +297,15 @@ def tg_answer_callback(callback_id, text=None):
     return _telegram_call(bot.answer_callback_query, callback_id, text)
 
 
+def tg_answer_pre_checkout(query_id, ok, error_message=None):
+    return _telegram_call(
+        bot.answer_pre_checkout_query,
+        query_id,
+        bool(ok),
+        error_message=error_message,
+    )
+
+
 def safe_handler(fn):
     """Bir handler içindeki beklenmeyen hatanın polling worker'ını düşürmesini engeller."""
     @wraps(fn)
@@ -297,7 +358,15 @@ except Exception:
 #  KORUMA FONKSİYONLARI
 # ══════════════════════════════════════════════════════════════
 def is_blocked(uid):
-    return uid in BLOCKED_USERS
+    if uid in BLOCKED_USERS:
+        return True
+    try:
+        blocked = bool(int(get_user(uid).get("banned") or 0))
+    except Exception:
+        blocked = False
+    if blocked:
+        BLOCKED_USERS.add(uid)
+    return blocked
 
 
 def check_spam(uid):
@@ -382,6 +451,7 @@ def init_db():
                     ref_by INTEGER DEFAULT 0,
                     ref_count INTEGER DEFAULT 0,
                     bonus_date TEXT DEFAULT '',
+                    banned INTEGER DEFAULT 0,
                     created_at TEXT DEFAULT ''
                 )
                 """
@@ -396,11 +466,26 @@ def init_db():
                 ("ref_by", "INTEGER DEFAULT 0"),
                 ("ref_count", "INTEGER DEFAULT 0"),
                 ("bonus_date", "TEXT DEFAULT ''"),
+                ("banned", "INTEGER DEFAULT 0"),
             ):
                 try:
                     conn.execute(f"ALTER TABLE users ADD COLUMN {col} {typ}")
                 except sqlite3.OperationalError:
                     pass
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS star_payments (
+                    charge_id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    offer_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    stars INTEGER NOT NULL,
+                    credits INTEGER DEFAULT 0,
+                    created_at TEXT DEFAULT ''
+                )
+                """
+            )
 
 
 def ensure_user(uid, username=""):
@@ -425,7 +510,7 @@ def get_user(uid):
 _USER_COLUMNS = {
     "username", "free_date", "free_used", "balance", "total_queries",
     "admin_date", "admin_used", "premium_until", "day_limit", "day_used",
-    "day_date", "ref_by", "ref_count", "bonus_date", "created_at",
+    "day_date", "ref_by", "ref_count", "bonus_date", "banned", "created_at",
 }
 
 
@@ -444,6 +529,18 @@ def set_user(uid, **kwargs):
 
 def is_admin(uid):
     return uid in ADMIN_IDS
+
+
+def set_blocked(uid, blocked=True):
+    """Ban durumunu kalıcı olarak SQLite'a yazar."""
+    ensure_user(uid)
+    value = 1 if blocked else 0
+    set_user(uid, banned=value)
+    if value:
+        BLOCKED_USERS.add(uid)
+    else:
+        BLOCKED_USERS.discard(uid)
+    return bool(value)
 
 
 def has_premium(uid):
@@ -499,8 +596,17 @@ def balance_of(uid):
     return int(get_user(uid).get("balance") or 0)
 
 
+def free_query_available(uid):
+    """Her kullanıcıya yalnızca bir kez verilen hoş geldin sorgusu."""
+    if is_admin(uid):
+        return False
+    return int(get_user(uid).get("free_used") or 0) == 0
+
+
 def can_query(uid):
     if is_admin(uid):
+        return True
+    if free_query_available(uid):
         return True
     if has_premium(uid):
         lim = day_limit_of(uid)
@@ -541,6 +647,11 @@ def use_query(uid):
                 pass
         return True
 
+    # Hoş geldin hakkı, satın alınan bakiyeden önce ve yalnızca bir kez tüketilir.
+    if int(u.get("free_used") or 0) == 0:
+        set_user(uid, free_used=1, total_queries=total)
+        return True
+
     if has_premium(uid):
         lim = day_limit_of(uid)
         if lim > 0:
@@ -567,6 +678,9 @@ def status_line(uid):
             f"(her {ADMIN_NOTIFY_EVERY}'de uyarı)"
         )
     parts = [f"💰 Bakiye: <b>{balance_of(uid)}</b>"]
+    parts.append(
+        f"🎁 Hoş geldin hakkı: <b>{'kullanılmadı' if free_query_available(uid) else 'kullanıldı'}</b>"
+    )
     if has_premium(uid):
         parts.append(f"💎 Üyelik: <b>{premium_left_text(uid)}</b>")
         lim = day_limit_of(uid)
@@ -596,6 +710,9 @@ def profile_text(uid):
         elif has_premium(uid):
             lines.append("🔍 Bugün: <b>Sınırsız üyelik</b>")
         lines.append(f"💰 İstek bakiyesi: <b>{balance_of(uid)}</b>")
+        lines.append(
+            f"🎁 Hoş geldin hakkı: <b>{'1 adet hazır' if free_query_available(uid) else 'kullanıldı'}</b>"
+        )
         if has_premium(uid):
             lines.append(f"💎 Üyelik bitiş: <b>{premium_left_text(uid)}</b>")
         else:
@@ -604,6 +721,7 @@ def profile_text(uid):
     bonus = (u.get("bonus_date") or "") == date.today().isoformat()
     lines.append(f"🎁 Günlük bonus: {'✅ alındı' if bonus else '❌ alınmadı'}")
     lines.append(f"👥 Davet edilen: <b>{int(u.get('ref_count') or 0)}</b>")
+    lines.append("🎁 Her 2 başarılı davet = +1 sorgu hakkı")
     lines.append("")
     lines.append(f"🔗 Senin linkin:")
     lines.append(f"https://t.me/{BOT_USERNAME}?start={uid}")
@@ -635,12 +753,119 @@ def grant_premium(uid, days, day_limit=0):
 
 def add_balance(uid, amount):
     ensure_user(uid)
+    amount = int(amount)
+    if amount <= 0:
+        return balance_of(uid)
     if is_admin(uid):
         bal = int(get_user(uid).get("balance") or 0)
     else:
         bal = balance_of(uid)
-    set_user(uid, balance=bal + int(amount))
+    set_user(uid, balance=bal + amount)
     return bal + int(amount)
+
+
+def star_offer_from_payload(payload):
+    prefix = "stars:"
+    if not isinstance(payload, str) or not payload.startswith(prefix):
+        return None
+    offer_key = payload[len(prefix):]
+    offer = STAR_OFFERS.get(offer_key)
+    if not offer:
+        return None
+    return offer_key, offer
+
+
+def claim_star_payment(charge_id, uid, payload, offer_key, offer, stars):
+    """Aynı Telegram ödeme güncellemesini ikinci kez hak vermeden kaydet."""
+    if not charge_id:
+        return False
+    with _db_lock:
+        with db() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO star_payments
+                (charge_id, user_id, payload, offer_key, kind, stars, credits, created_at)
+                VALUES (?,?,?,?,?,?,?,?)
+                """,
+                (
+                    str(charge_id), uid, payload, offer_key, offer["kind"],
+                    int(stars), int(offer.get("credits") or 0),
+                    datetime.now().isoformat(timespec="seconds"),
+                ),
+            )
+            return cur.rowcount == 1
+
+
+def stars_info_text():
+    return (
+        "💎 <b>Telegram Stars ile sorgu hakkı</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "🔎 1 hak = 1 arama\n"
+        "🎁 Yeni kullanıcıya 1 ücretsiz sorgu\n"
+        "👥 2 arkadaş daveti = +1 sorgu hakkı\n\n"
+        "📦 <b>Tek seferlik paketler</b>\n"
+        "• 20 istek — <b>105 ⭐</b>\n"
+        "• 50 istek — <b>250 ⭐</b>\n"
+        "• 100 istek — <b>500 ⭐</b>\n"
+        "• 500 istek — <b>2.000 ⭐</b>\n"
+        "• 1000 istek — <b>3.000 ⭐</b> 🔥\n\n"
+        "🔄 <b>30 günlük abonelik</b>\n"
+        "• Günde 25 istek / ayda 750 istek — <b>1.100 ⭐</b>\n\n"
+        "Ödeme Telegram Stars üzerinden yapılır; ödeme onaylandıktan sonra haklar otomatik eklenir."
+    )
+
+
+def referral_text(uid):
+    link = f"https://t.me/{BOT_USERNAME}?start={uid}"
+    encoded = quote(link, safe="")
+    share_url = quote(
+        "TeleStalkZERO'da 1 ücretsiz sorgu hakkını kullan: " + link,
+        safe="",
+    )
+    u = get_user(uid)
+    count = int(u.get("ref_count") or 0)
+    return (
+        "👥 <b>Arkadaş davet sistemi</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "2 arkadaşın botu linkinle başlatırsa +1 sorgu hakkı kazanırsın.\n"
+        f"📊 Başarılı davet: <b>{count}</b>\n"
+        f"🎁 Sonraki ödül: <b>{2 - (count % 2) if count % 2 else 2}</b> davet\n\n"
+        f"🔗 Davet linkin:\n<code>{_esc(link)}</code>\n\n"
+        f"Arkadaşına göndermek için: <a href=\"https://t.me/share/url?url={encoded}&text={share_url}\">Paylaş</a>"
+    )
+
+
+def paid_users_text():
+    with _db_lock:
+        with db() as conn:
+            rows = conn.execute(
+                """
+                SELECT sp.user_id, COALESCE(u.username, '') AS username,
+                       COUNT(*) AS payments,
+                       COALESCE(SUM(sp.stars), 0) AS stars,
+                       COALESCE(SUM(sp.credits), 0) AS credits,
+                       MAX(sp.created_at) AS last_payment
+                FROM star_payments sp
+                LEFT JOIN users u ON u.user_id = sp.user_id
+                GROUP BY sp.user_id, u.username
+                ORDER BY last_payment DESC
+                LIMIT 50
+                """
+            ).fetchall()
+    if not rows:
+        return "💳 <b>Satın alan kullanıcılar</b>\n━━━━━━━━━━━━━━━━━━━━━\nHenüz başarılı Stars ödemesi yok."
+    lines = [
+        "💳 <b>Satın alan kullanıcılar</b>",
+        "━━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for row in rows:
+        name = f"@{row['username']}" if row["username"] else "kullanıcı adı yok"
+        lines.append(
+            f"• <code>{row['user_id']}</code> { _esc(name) } — "
+            f"{row['credits']} hak / {row['stars']} ⭐ — {row['payments']} ödeme"
+        )
+    text = "\n".join(lines)
+    return text[:3900]
 
 
 # ══════════════════════════════════════════════════════════════
@@ -832,7 +1057,7 @@ def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT
                     _decode_api_response(
                         _api_get(
                             f"{SEARCH_API_URL}/v1/lookup",
-                            {"type": kind, "query": query},
+                            {"type": kind, "query": q},
                             timeout,
                         )
                     )
@@ -993,7 +1218,8 @@ def format_result(payload: dict, title: str = "Sonuç") -> str:
 def home_kb(uid):
     mk = InlineKeyboardMarkup(row_width=1)
     mk.add(_btn("🔍 Aramaya Başla", "search_menu", "primary"))
-    mk.add(_btn("💰 Bakiye Al", "get_balance_info", "success"))
+    mk.add(_btn("💎 Stars ile Hak Al", "get_balance_info", "success"))
+    mk.add(_btn("👥 Arkadaş Davet Et", "referrals", "primary"))
     row = [_btn("👤 Profil", "profile", "primary")]
     if is_admin(uid):
         row.append(_btn("🛡 Admin", "admin_panel", "danger"))
@@ -1015,6 +1241,7 @@ def search_kb():
         _btn("🚗 Araç / Plaka", "q_plate", "danger"),
         _btn("📧 Email", "q_email", "danger"),
     )
+    mk.add(_btn("💎 Stars ile Hak Al", "get_balance_info", "success"))
     mk.add(_btn("◀️ Geri", "home", "primary"))
     return mk
 
@@ -1027,9 +1254,30 @@ def back_kb(to="home"):
 
 def profile_kb(uid):
     mk = InlineKeyboardMarkup(row_width=1)
-    mk.add(_btn("💰 Bakiye Al", "get_balance_info", "success"))
+    mk.add(_btn("💎 Stars ile Hak Al", "get_balance_info", "success"))
+    mk.add(_btn("👥 Arkadaş Davet Et", "referrals", "primary"))
     if is_admin(uid):
         mk.add(_btn("🛡 Admin Panel", "admin_panel", "danger"))
+    mk.add(_btn("◀️ Geri", "home", "primary"))
+    return mk
+
+
+def stars_kb():
+    mk = InlineKeyboardMarkup(row_width=1)
+    for key in ("pack_20", "pack_50", "pack_100", "pack_500", "pack_1000"):
+        offer = STAR_OFFERS[key]
+        label = f"💎 {offer['credits']} istek — {offer['stars']} ⭐"
+        mk.add(_btn(label, f"buy_{key}", "success"))
+    sub = STAR_OFFERS["sub_30"]
+    mk.add(_btn(f"🔄 30 gün / {sub['stars']} ⭐", "buy_sub_30", "primary"))
+    mk.add(_btn("👥 Davet linkim", "referrals", "primary"))
+    mk.add(_btn("◀️ Geri", "home", "danger"))
+    return mk
+
+
+def referral_kb():
+    mk = InlineKeyboardMarkup(row_width=1)
+    mk.add(_btn("💎 Stars ile Hak Al", "get_balance_info", "success"))
     mk.add(_btn("◀️ Geri", "home", "primary"))
     return mk
 
@@ -1038,6 +1286,8 @@ def admin_kb():
     mk = InlineKeyboardMarkup(row_width=1)
     mk.add(_btn("💰 Bakiye Ver", "adm_bal", "success"))
     mk.add(_btn("📅 Üyelik Ver (süre + limit)", "adm_prem", "primary"))
+    mk.add(_btn("🚫 Kullanıcı Banla / Aç", "adm_ban", "danger"))
+    mk.add(_btn("💳 Satın Alan Kullanıcılar", "adm_buyers", "primary"))
     mk.add(_btn("📊 Kullanıcı Bilgi", "adm_info", "primary"))
     mk.add(_btn("◀️ Geri", "home", "danger"))
     return mk
@@ -1206,7 +1456,7 @@ def cmd_start(msg):
         arg = parts[1].strip()
         if arg.isdigit():
             ref = int(arg)
-            if ref != uid:
+            if ref != uid and not is_blocked(ref):
                 u = get_user(uid)
                 if not int(u.get("ref_by") or 0):
                     set_user(uid, ref_by=ref)
@@ -1256,6 +1506,152 @@ def cmd_status(msg):
     if is_blocked(uid):
         return
     tg_send_message(msg.chat.id, profile_text(uid), reply_markup=profile_kb(uid))
+
+
+@bot.message_handler(commands=["terms"])
+@safe_handler
+def cmd_terms(msg):
+    tg_send_message(
+        msg.chat.id,
+        "📄 <b>Kullanım ve ödeme koşulları</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "• 1 sorgu hakkı, 1 başarılı arama içindir.\n"
+        "• Yeni kullanıcıya 1 ücretsiz sorgu hakkı verilir.\n"
+        "• Paketler Telegram Stars (XTR) ile satılır.\n"
+        "• Ödeme yalnızca Telegram'ın başarılı ödeme bildirimi geldikten sonra hesaba tanımlanır.\n"
+        "• Dijital sorgu hakları kullanıldığında iade/itiraz için destek hesabına yazın.\n\n"
+        f"Destek: {CONTACT_ADMIN}",
+        reply_markup=home_kb(msg.from_user.id),
+    )
+
+
+@bot.message_handler(commands=["paysupport"])
+@safe_handler
+def cmd_pay_support(msg):
+    tg_send_message(
+        msg.chat.id,
+        "💬 <b>Ödeme desteği</b>\n"
+        "Ödeme veya hak tanımlama sorunu varsa ödeme makbuzunu ve kullanıcı ID'ni gönder:\n"
+        f"{CONTACT_ADMIN}",
+        reply_markup=home_kb(msg.from_user.id),
+    )
+
+
+def send_star_offer(chat_id, offer_key):
+    offer = STAR_OFFERS.get(offer_key)
+    if not offer:
+        return False
+    payload = f"stars:{offer_key}"
+    price = types.LabeledPrice(
+        label=offer["title"], amount=int(offer["stars"])
+    )
+    if offer["kind"] == "subscription":
+        link = _telegram_call(
+            bot.create_invoice_link,
+            title=offer["title"],
+            description=offer["description"],
+            payload=payload,
+            provider_token="",
+            currency=STAR_CURRENCY,
+            prices=[price],
+            subscription_period=STAR_SUBSCRIPTION_PERIOD,
+        )
+        if not link:
+            return False
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("💎 Aboneliği Başlat", url=link))
+        tg_send_message(
+            chat_id,
+            f"🔄 <b>{offer['title']}</b>\n"
+            f"{offer['description']}\n"
+            f"Fiyat: <b>{offer['stars']} ⭐</b>\n\n"
+            "Aşağıdaki düğmeden Telegram Stars ile ödeme yap:",
+            reply_markup=markup,
+        )
+        return True
+
+    result = _telegram_call(
+        bot.send_invoice,
+        chat_id=chat_id,
+        title=offer["title"],
+        description=offer["description"],
+        invoice_payload=payload,
+        provider_token="",
+        currency=STAR_CURRENCY,
+        prices=[price],
+        timeout=25,
+    )
+    return result is not None
+
+
+@bot.pre_checkout_query_handler(func=lambda query: True)
+@safe_handler
+def on_pre_checkout(query):
+    payload = getattr(query, "invoice_payload", "") or ""
+    parsed = star_offer_from_payload(payload)
+    currency = getattr(query, "currency", "") or ""
+    amount = int(getattr(query, "total_amount", 0) or 0)
+    if not parsed:
+        tg_answer_pre_checkout(
+            query.id, False, "Bu ödeme paketi artık geçerli değil. Lütfen yeni fatura oluşturun."
+        )
+        return
+    _, offer = parsed
+    if currency != STAR_CURRENCY or amount != int(offer["stars"]):
+        tg_answer_pre_checkout(
+            query.id, False, "Ödeme tutarı doğrulanamadı. Lütfen yeni fatura oluşturun."
+        )
+        return
+    # Telegram, bu yanıtı 10 saniye içinde almazsa checkout'u iptal eder.
+    tg_answer_pre_checkout(query.id, True)
+
+
+@bot.message_handler(content_types=["successful_payment"])
+@safe_handler
+def on_successful_payment(msg):
+    uid = msg.from_user.id
+    ensure_user(uid, msg.from_user.username or "")
+    payment = msg.successful_payment
+    payload = getattr(payment, "invoice_payload", "") or ""
+    parsed = star_offer_from_payload(payload)
+    currency = getattr(payment, "currency", "") or ""
+    stars = int(getattr(payment, "total_amount", 0) or 0)
+    charge_id = (
+        getattr(payment, "telegram_payment_charge_id", "")
+        or getattr(payment, "provider_payment_charge_id", "")
+    )
+    if not parsed or currency != STAR_CURRENCY:
+        LOGGER.warning("Geçersiz Stars ödeme bildirimi: uid=%s payload=%s", uid, payload[:80])
+        tg_send_message(uid, "⚠️ Ödeme doğrulanamadı. Lütfen /paysupport üzerinden destek al.")
+        return
+    offer_key, offer = parsed
+    if stars != int(offer["stars"]):
+        LOGGER.warning("Stars tutarı uyuşmuyor: uid=%s offer=%s amount=%s", uid, offer_key, stars)
+        tg_send_message(uid, "⚠️ Ödeme tutarı paketle eşleşmiyor. Lütfen /paysupport üzerinden destek al.")
+        return
+    if not claim_star_payment(charge_id, uid, payload, offer_key, offer, stars):
+        tg_send_message(uid, "ℹ️ Bu ödeme daha önce hesabına işlendi.", reply_markup=home_kb(uid))
+        return
+
+    if offer["kind"] == "pack":
+        new_balance = add_balance(uid, offer["credits"])
+        tg_send_message(
+            uid,
+            "✅ <b>Ödeme başarılı!</b>\n"
+            f"+{offer['credits']} sorgu hakkı hesabına eklendi.\n"
+            f"💰 Yeni bakiye: <b>{new_balance}</b>",
+            reply_markup=home_kb(uid),
+        )
+        return
+
+    until = grant_premium(uid, offer["days"], offer["day_limit"])
+    tg_send_message(
+        uid,
+        "✅ <b>Abonelik aktif!</b>\n"
+        f"Günde <b>{offer['day_limit']}</b> sorgu, {offer['days']} gün boyunca.\n"
+        f"Bitiş: <code>{until[:19]}</code>",
+        reply_markup=home_kb(uid),
+    )
 
 
 @bot.callback_query_handler(func=lambda c: True)
@@ -1318,20 +1714,35 @@ def on_callback(call):
             tg_send_message(cid, "🔍 Arama menüsü", reply_markup=search_kb())
         return
 
-    # ── Bakiye Al ──
+    # ── Telegram Stars ile bakiye / abonelik ──
     if data == "get_balance_info":
-        text = (
-            "💰 <b>Bakiye / Üyelik Al</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━━\n"
-            f"Bakiye veya üyelik almak için admin ile iletişime geç:\n\n"
-            f"👤 Admin: <b>{CONTACT_ADMIN}</b>\n\n"
-            f"💬 Telegram'dan yaz, sana fiyat ve paketleri söylesin.\n\n"
-            f"<i>Ödeme sonrası bakiyen otomatik yüklenir.</i>"
-        )
+        text = stars_info_text()
         try:
-            tg_edit_message_text(text, cid, mid, reply_markup=back_kb("home"))
+            tg_edit_message_text(text, cid, mid, reply_markup=stars_kb())
         except Exception:
-            tg_send_message(cid, text, reply_markup=back_kb("home"))
+            tg_send_message(cid, text, reply_markup=stars_kb())
+        return
+
+    if data == "referrals":
+        try:
+            tg_edit_message_text(
+                referral_text(uid), cid, mid, reply_markup=referral_kb()
+            )
+        except Exception:
+            tg_send_message(cid, referral_text(uid), reply_markup=referral_kb())
+        return
+
+    if data.startswith("buy_"):
+        offer_key = data[4:]
+        if offer_key not in STAR_OFFERS:
+            tg_send_message(cid, "❌ Paket bulunamadı.", reply_markup=stars_kb())
+            return
+        if not send_star_offer(cid, offer_key):
+            tg_send_message(
+                cid,
+                "❌ Telegram Stars faturası oluşturulamadı. Birkaç saniye sonra tekrar dene.",
+                reply_markup=stars_kb(),
+            )
         return
 
     # ── Admin ──
@@ -1383,6 +1794,26 @@ def on_callback(call):
         )
         return
 
+    if data == "adm_ban":
+        if not is_admin(uid):
+            return
+        with _state_lock:
+            USER_STATE[uid] = {"action": "adm_ban"}
+        tg_send_message(
+            cid,
+            "🚫 <b>Kullanıcı banla / aç</b>\n"
+            "Banlamak için sadece ID, banı kaldırmak için <code>ID aç</code> gönder.\n\n"
+            "Örnek: <code>123456789</code> veya <code>123456789 aç</code>",
+            reply_markup=back_kb("admin_panel"),
+        )
+        return
+
+    if data == "adm_buyers":
+        if not is_admin(uid):
+            return
+        tg_send_message(cid, paid_users_text(), reply_markup=back_kb("admin_panel"))
+        return
+
     if data == "adm_info":
         if not is_admin(uid):
             return
@@ -1407,8 +1838,8 @@ def on_callback(call):
                 "❌ <b>Sorgulamaya hakkın yok!</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━\n"
                 f"{status_line(uid)}\n\n"
-                "Bakiye veya üyelik gerekir.",
-                reply_markup=home_kb(uid),
+                "Ücretsiz hakkın bitti. Stars ile paket alabilir veya arkadaş davet edebilirsin.",
+                reply_markup=stars_kb(),
             )
             return
         with _state_lock:
@@ -1467,6 +1898,41 @@ def on_text(msg):
             pass
         return
 
+    if action == "adm_ban" and is_admin(uid):
+        with _state_lock:
+            USER_STATE.pop(uid, None)
+        parts = text.split()
+        if not parts or not parts[0].isdigit():
+            tg_reply_to(
+                msg,
+                "❌ Format: <code>user_id</code> veya <code>user_id aç</code>",
+                reply_markup=admin_kb(),
+            )
+            return
+        target = int(parts[0])
+        if target in ADMIN_IDS:
+            tg_reply_to(msg, "❌ Admin hesabı banlanamaz.", reply_markup=admin_kb())
+            return
+        should_unban = len(parts) > 1 and parts[1].lower() in {"aç", "ac", "unban", "open"}
+        set_blocked(target, not should_unban)
+        if should_unban:
+            tg_reply_to(
+                msg,
+                f"✅ <code>{target}</code> kullanıcısının banı kaldırıldı.",
+                reply_markup=admin_kb(),
+            )
+        else:
+            tg_reply_to(
+                msg,
+                f"🚫 <code>{target}</code> kullanıcısı banlandı.",
+                reply_markup=admin_kb(),
+            )
+            try:
+                tg_send_message(target, "🚫 Hesabın bot yöneticisi tarafından engellendi.")
+            except Exception:
+                pass
+        return
+
     if action == "adm_prem" and is_admin(uid):
         with _state_lock:
             USER_STATE.pop(uid, None)
@@ -1519,8 +1985,10 @@ def on_text(msg):
     if not can_query(uid):
         tg_reply_to(
             msg,
-            "❌ Sorgulamaya hakkın yok.\n" + status_line(uid),
-            reply_markup=home_kb(uid),
+            "❌ Sorgulamaya hakkın yok.\n"
+            + status_line(uid)
+            + "\n\nStars ile paket alabilir veya arkadaş davet edebilirsin.",
+            reply_markup=stars_kb(),
         )
         return
 

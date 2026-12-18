@@ -37,7 +37,17 @@ LOG_LEVEL=INFO
 
 Token ve API keyi kaynak koda, GitHub'a veya bu dosyaya yazma.
 
-## 3. SQLite kalıcılığı
+## 3. Telegram Stars ve kullanıcı hakları
+
+- Yeni kullanıcıya bir kez 1 ücretsiz sorgu hakkı verilir.
+- Telegram içindeki dijital sorgu hakları yalnızca Telegram Stars (`XTR`) ile satılır.
+- 2 başarılı arkadaş daveti karşılığında 1 sorgu hakkı eklenir.
+- 30 günlük paket, Telegram invoice linki üzerinden `subscription_period=2592000` ile oluşturulur.
+- Ödeme yalnızca `successful_payment` güncellemesi doğrulandıktan sonra hesaba yazılır; aynı ödeme
+  `telegram_payment_charge_id` ile ikinci kez işlenmez.
+- Admin panelinde ban/aç ve başarılı ödeme yapan kullanıcılar listesi bulunur.
+
+## 4. SQLite kalıcılığı
 
 Railway servisinde bir Volume oluşturup mount path olarak `/data` seç. Kod, Railway'in `RAILWAY_VOLUME_MOUNT_PATH` değişkenini otomatik kullanır. İstersen açıkça şu iki variable'ı da ekleyebilirsin:
 
@@ -48,7 +58,7 @@ CYBERINTEL_LOG=/data/tele_stalkzero.log
 
 Volume olmazsa bot çalışır, fakat SQLite kullanıcı/bakiye verileri yeniden deploy sonrasında kalıcı olmaz.
 
-## 4. Deploy
+## 5. Deploy
 
 Railway CLI ile proje klasöründe:
 
