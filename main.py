@@ -892,6 +892,22 @@ def _retry_after_seconds(response):
         return None
 
 
+def _api_error_detail(response):
+    """5xx yanıtındaki güvenli hata özetini log için çıkarır."""
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        detail = payload.get("error") or payload.get("message") or payload.get("detail")
+        if detail:
+            return str(detail)[:180]
+    try:
+        return response.text.strip()[:180]
+    except Exception:
+        return ""
+
+
 def _api_get(url, params, timeout):
     # Hem global istek aralığı hem de eşzamanlı istek sınırı uygulanır.
     with API_SEMAPHORE:
@@ -915,7 +931,12 @@ def _decode_api_response(response):
             "API hız limiti uyguladı", _retry_after_seconds(response)
         )
     if status == 408 or 500 <= status <= 599:
-        raise RetryableAPIError(f"API geçici hata döndürdü ({status})")
+        detail = _api_error_detail(response)
+        suffix = f": {detail}" if detail else ""
+        raise RetryableAPIError(
+            f"API geçici hata döndürdü ({status}){suffix}",
+            _retry_after_seconds(response),
+        )
     if status >= 400:
         return {"ok": False, "error": f"API HTTP hatası ({status})"}
 
@@ -971,6 +992,7 @@ def _resolve_pending(payload):
         next_wait = API_POLL_INTERVAL
 
     deadline = time.monotonic() + API_POLL_MAX_WAIT
+    transient_errors = 0
     while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
         time.sleep(min(next_wait, max(0.0, remaining)))
@@ -987,6 +1009,7 @@ def _resolve_pending(payload):
             if not _is_pending(result):
                 LOGGER.info("API result polling tamamlandı")
                 return result
+            transient_errors = 0
             poll_meta = result.get("meta") or {}
             try:
                 next_wait = max(
@@ -996,13 +1019,44 @@ def _resolve_pending(payload):
             except (TypeError, ValueError):
                 next_wait = API_POLL_INTERVAL
         except RetryableAPIError as exc:
-            LOGGER.warning("Result polling geçici hata: %s", type(exc).__name__)
+            transient_errors += 1
+            LOGGER.warning(
+                "Result polling geçici hata (%s/%s): %s",
+                transient_errors,
+                3,
+                str(exc)[:180],
+            )
+            if transient_errors >= 3:
+                raise RetryableAPIError(
+                    f"Result endpoint art arda geçici hata verdi: {str(exc)[:140]}",
+                    exc.retry_after,
+                ) from exc
             next_wait = _backoff_seconds(1, exc.retry_after)
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, socket.gaierror) as exc:
-            LOGGER.warning("Result polling bağlantı hatası: %s", type(exc).__name__)
+            transient_errors += 1
+            LOGGER.warning(
+                "Result polling bağlantı hatası (%s/%s): %s",
+                transient_errors,
+                3,
+                type(exc).__name__,
+            )
+            if transient_errors >= 3:
+                raise RetryableAPIError(
+                    "Result endpoint bağlantısı art arda başarısız oldu"
+                ) from exc
             next_wait = API_BACKOFF_BASE
         except requests.exceptions.RequestException as exc:
-            LOGGER.warning("Result polling isteği başarısız: %s", type(exc).__name__)
+            transient_errors += 1
+            LOGGER.warning(
+                "Result polling isteği başarısız (%s/%s): %s",
+                transient_errors,
+                3,
+                type(exc).__name__,
+            )
+            if transient_errors >= 3:
+                raise RetryableAPIError(
+                    "Result endpoint art arda başarısız oldu"
+                ) from exc
             next_wait = API_BACKOFF_BASE
 
     return {
@@ -1016,6 +1070,19 @@ def _backoff_seconds(attempt, retry_after=None):
         return retry_after
     base = API_BACKOFF_BASE * (2 ** max(0, attempt - 1))
     return min(API_BACKOFF_MAX, base + random.uniform(0, 0.5))
+
+
+def _lookup_endpoint(url, params, timeout):
+    return _resolve_pending(
+        _decode_api_response(_api_get(url, params, timeout))
+    )
+
+
+def _has_result_data(payload):
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return False
+    data = payload.get("data") or {}
+    return any(data.get(key) for key in ("main", "bases", "profile_all"))
 
 
 def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT,
@@ -1044,42 +1111,85 @@ def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT
     for attempt in range(1, retries + 2):
         try:
             if kind is None:
-                data = _resolve_pending(
-                    _decode_api_response(
-                        _api_get(f"{SEARCH_API_URL}/lookup", {"query": q}, timeout)
-                    )
+                data = _lookup_endpoint(
+                    f"{SEARCH_API_URL}/lookup", {"query": q}, timeout
                 )
-            else:
-                # Arama sağlayıcısının güncel endpoint'i explicit türlerde
-                # (Telegram dahil) /v1/lookup'tur. Eski /lookup endpoint'i
-                # Telegram sorgularında 500 "no free sessions" döndürebiliyor.
-                data = _resolve_pending(
-                    _decode_api_response(
-                        _api_get(
+            elif kind == "telegram":
+                # Telegram için kullanıcının verdiği çalışan curl akışı
+                # birincil kaynaktır: /lookup?query=@username.
+                # Provider bu endpointte geçici 500 verirse typed v1 akışına
+                # düş; böylece tek bozuk backend yolu sorguyu kilitlemez.
+                data = None
+                last_retryable = None
+                # Sayısal Telegram ID'leri legacy otomatik sınıflandırıcıya
+                # gönderilirse telefon numarası gibi yorumlanabiliyor. Bu
+                # durumda tek ve açık rota kullan: type=telegram.
+                if q.isdigit():
+                    telegram_candidates = (
+                        (
+                            "v1-id",
+                            f"{SEARCH_API_URL}/v1/lookup",
+                            {"type": "telegram", "query": q},
+                        ),
+                    )
+                else:
+                    telegram_candidates = (
+                        (
+                            "legacy",
+                            f"{SEARCH_API_URL}/lookup",
+                            {"query": q},
+                        ),
+                        (
+                            "v1",
                             f"{SEARCH_API_URL}/v1/lookup",
                             {"type": kind, "query": q},
-                            timeout,
+                        ),
+                    )
+                for endpoint_name, endpoint_url, endpoint_params in telegram_candidates:
+                    try:
+                        candidate = _lookup_endpoint(
+                            endpoint_url, endpoint_params, timeout
                         )
+                    except RetryableAPIError as exc:
+                        last_retryable = exc
+                        LOGGER.warning(
+                            "Telegram %s endpoint geçici hata: %s",
+                            endpoint_name,
+                            str(exc)[:180],
+                        )
+                        continue
+
+                    data = candidate
+                    if candidate.get("_fatal") or _has_result_data(candidate):
+                        if endpoint_name != "legacy":
+                            LOGGER.info("Telegram v1 fallback başarıyla sonuçlandı")
+                        break
+                    LOGGER.warning(
+                        "Telegram %s endpoint veri döndürmedi; fallback deneniyor",
+                        endpoint_name,
                     )
+
+                if data is None:
+                    if last_retryable:
+                        raise last_retryable
+                    data = {
+                        "ok": False,
+                        "error": "Telegram arama sağlayıcısı sonuç döndürmedi.",
+                    }
+            else:
+                data = _lookup_endpoint(
+                    f"{SEARCH_API_URL}/v1/lookup",
+                    {"type": kind, "query": q},
+                    timeout,
                 )
-                has_data = bool(
-                    data.get("ok")
-                    and any(
-                        (data.get("data") or {}).get(key)
-                        for key in ("main", "bases", "profile_all")
-                    )
-                )
+                has_data = _has_result_data(data)
                 # Eski endpoint yalnızca yeni endpoint boş dönerse denenir;
                 # her sorguda iki istek atıp API'yi gereksiz zorlamaz.
-                if kind != "telegram" and not has_data and not data.get("_fatal"):
-                    data = _resolve_pending(
-                        _decode_api_response(
-                            _api_get(
-                                f"{SEARCH_API_URL}/lookup",
-                                {"query": query},
-                                timeout,
-                            )
-                        )
+                if not has_data and not data.get("_fatal"):
+                    data = _lookup_endpoint(
+                        f"{SEARCH_API_URL}/lookup",
+                        {"query": query},
+                        timeout,
                     )
 
             API_CIRCUIT.success()
@@ -1089,7 +1199,7 @@ def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT
         except RetryableAPIError as exc:
             API_CIRCUIT.failure()
             if attempt > retries:
-                LOGGER.warning("Arama API geçici hatası: %s", exc)
+                LOGGER.warning("Arama API geçici hatası: %s", str(exc)[:220])
                 return {
                     "ok": False,
                     "error": "Arama servisi geçici olarak yanıt vermiyor. Lütfen biraz sonra tekrar deneyin.",
@@ -1133,7 +1243,7 @@ def _esc(s):
     return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def format_result(payload: dict, title: str = "Sonuç") -> str:
+def format_result(payload: dict, title: str = "Sonuç", service_label: str | None = None) -> str:
     if not payload:
         return "❌ Boş yanıt."
     if not payload.get("ok", True) and payload.get("error"):
@@ -1146,8 +1256,11 @@ def format_result(payload: dict, title: str = "Sonuç") -> str:
     lines = [f"🔎 <b>{_esc(title)}</b>", "━━━━━━━━━━━━━━━━━━━━━"]
     if meta.get("query"):
         lines.append(f"📌 Sorgu: <code>{_esc(meta.get('query'))}</code>")
-    if meta.get("kind"):
-        lines.append(f"🏷 Tür: <b>{_esc(meta.get('kind'))}</b>")
+    # Sağlayıcının otomatik sınıflandırmasını kullanıcıya servis etiketi olarak
+    # göstermiyoruz. Seçilen Telegram/Telefon/VK menüsü kesin kaynaktır.
+    display_kind = service_label or meta.get("kind")
+    if display_kind:
+        lines.append(f"🏷 Tür: <b>{_esc(display_kind)}</b>")
     if meta.get("duration_ms"):
         lines.append(f"⏱ {meta.get('duration_ms')} ms")
     if msg:
@@ -2060,7 +2173,11 @@ def on_text(msg):
     if result.get("ok"):
         use_query(uid)
 
-    body = format_result(result, TITLES.get(kind, "Sonuç"))
+    body = format_result(
+        result,
+        TITLES.get(kind, "Sonuç"),
+        service_label=SERVICE_NAMES.get(kind, TITLES.get(kind, "Sorgu")),
+    )
     body += f"\n\n{status_line(uid)}"
 
     if loading_msg:
