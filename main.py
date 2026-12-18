@@ -1097,6 +1097,25 @@ def _has_result_data(payload):
     return any(data.get(key) for key in ("main", "bases", "profile_all"))
 
 
+def _is_ambiguous_telegram_result(payload):
+    """Provider'ın sayıyı telefon sanıp seçim isteyen yanıtını ayırt eder."""
+    if not isinstance(payload, dict):
+        return False
+    data = payload.get("data") or {}
+    main = data.get("main") or {}
+    if isinstance(main, dict):
+        if any("Выберите подходящий вариант" in str(key) for key in main):
+            return True
+        if any("номер телефона" in str(value).lower() for value in main.values()):
+            return True
+    for base in data.get("bases") or []:
+        if isinstance(base, dict) and "Не удалось определить тип запроса" in str(
+            base.get("name") or ""
+        ):
+            return True
+    return False
+
+
 def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT,
                retries: int = API_RETRIES, retry_wait: float = API_BACKOFF_BASE):
     query = (query or "").strip()
@@ -1135,13 +1154,18 @@ def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT
                 last_retryable = None
                 # Sayısal Telegram ID'leri legacy otomatik sınıflandırıcıya
                 # gönderilirse telefon numarası gibi yorumlanabiliyor. Bu
-                # durumda tek ve açık rota kullan: type=telegram.
+                # durumda yalnızca açık Telegram ID rotalarını kullan.
                 if q.isdigit():
                     telegram_candidates = (
                         (
-                            "v1-id",
+                            "v1-telegram-id",
                             f"{SEARCH_API_URL}/v1/lookup",
-                            {"type": "telegram", "query": q},
+                            {"type": "telegram_id", "query": q},
+                        ),
+                        (
+                            "v1-telegram-at-id",
+                            f"{SEARCH_API_URL}/v1/lookup",
+                            {"type": "telegram", "query": f"@{q}"},
                         ),
                     )
                 else:
@@ -1172,10 +1196,20 @@ def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT
                         continue
 
                     data = candidate
-                    if candidate.get("_fatal") or _has_result_data(candidate):
+                    is_ambiguous_id = q.isdigit() and _is_ambiguous_telegram_result(
+                        candidate
+                    )
+                    if candidate.get("_fatal") or (
+                        _has_result_data(candidate) and not is_ambiguous_id
+                    ):
                         if endpoint_name != "legacy":
                             LOGGER.info("Telegram v1 fallback başarıyla sonuçlandı")
                         break
+                    if is_ambiguous_id:
+                        LOGGER.warning(
+                            "Telegram %s endpoint ID'yi otomatik sınıflandırdı; fallback deneniyor",
+                            endpoint_name,
+                        )
                     LOGGER.warning(
                         "Telegram %s endpoint veri döndürmedi; fallback deneniyor",
                         endpoint_name,
