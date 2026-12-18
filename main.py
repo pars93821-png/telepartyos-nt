@@ -256,23 +256,35 @@ _PROGRESS_LAST_TEXT = {}
 _progress_lock = threading.Lock()
 
 
+def _telegram_exception_detail(exc):
+    """Telegram hatalarını token sızdırmadan tanılanabilir hale getirir."""
+    detail = str(exc) or repr(exc)
+    detail = detail.replace(BOT_TOKEN, "<redacted-token>")
+    codes = []
+    for attr in ("error_code", "status_code"):
+        value = getattr(exc, attr, None)
+        if value is not None and value not in codes:
+            codes.append(value)
+    code_text = f" code={','.join(map(str, codes))}" if codes else ""
+    return f"{type(exc).__name__}{code_text}: {detail[:300]}"
+
+
 def _telegram_call(method, *args, **kwargs):
     """Telegram ağ hatalarını handler'ı düşürmeden sınırlı şekilde tekrarlar."""
     for attempt in range(TELEGRAM_RETRIES + 1):
         try:
             return method(*args, **kwargs)
         except Exception as exc:
-            detail = str(exc)
+            detail = _telegram_exception_detail(exc)
             if "message is not modified" in detail.lower():
                 # Telegram aynı içeriği tekrar düzenlemeyi 400 ile reddeder;
                 # bu beklenen bir no-op'tur, hata olarak loglama.
                 LOGGER.debug("Telegram edit no-op: message is not modified")
                 return True
             if attempt >= TELEGRAM_RETRIES:
-                detail = detail.replace(BOT_TOKEN, "<redacted-token>")
                 LOGGER.warning(
-                    "Telegram çağrısı başarısız: %s %s",
-                    type(exc).__name__, detail[:300],
+                    "Telegram çağrısı başarısız: %s",
+                    detail,
                 )
                 return None
             time.sleep(min(5.0, 0.5 * (2 ** attempt) + random.random() * 0.25))
@@ -2218,9 +2230,19 @@ def main():
                 LOGGER.info("Kapatma isteği alındı")
                 break
             except Exception as exc:
+                detail = _telegram_exception_detail(exc)
+                error_code = getattr(exc, "error_code", None)
+                if error_code is None:
+                    error_code = getattr(exc, "status_code", None)
+                if error_code == 401:
+                    LOGGER.critical(
+                        "Telegram BOT_TOKEN reddedildi (401); Railway BOT_TOKEN değişkenini kontrol edin: %s",
+                        detail,
+                    )
+                    raise
                 LOGGER.warning(
                     "Telegram polling hatası: %s; %.1fs sonra yeniden denenecek",
-                    type(exc).__name__, poll_delay,
+                    detail, poll_delay,
                 )
                 time.sleep(poll_delay + random.uniform(0, 0.5))
                 poll_delay = min(60.0, poll_delay * 2)
