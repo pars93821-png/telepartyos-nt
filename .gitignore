@@ -1,0 +1,18 @@
+__pycache__/
+*.py[cod]
+*.db
+*.db-*
+*.log
+.env
+.venv/
+deepseek_python_original_backup.py
+output/
+tmp/
+
+# Eski hazırlık kopyaları ve paketler
+github_railway_repo/
+tele_stalkzero_repo/
+.reference-backup-*/
+*.zip
+deepseek_python_hardened.py
+safe_public_profile_audit.py
