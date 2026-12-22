@@ -80,6 +80,7 @@ ADMIN_IDS = {
 
 FREE_DAILY = 0
 ADMIN_NOTIFY_EVERY = 30
+DAILY_RIGHTS_PER_DAY = 1
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "TeleStalkZERO_bot")
 CONTACT_ADMIN = os.environ.get("CONTACT_ADMIN", "@hackledin")
 
@@ -159,6 +160,11 @@ API_POLL_INTERVAL = max(1.0, float(os.environ.get("API_POLL_INTERVAL", "5")))
 API_POLL_MAX_WAIT = max(
     API_POLL_INTERVAL,
     min(240.0, float(os.environ.get("API_POLL_MAX_WAIT", "240"))),
+)
+# Kuyruktaki sorgular için birkaç 502/503 normal olabilir. Eski değer olan
+# üç ardışık hata, telefon/e-posta gibi daha yavaş türleri sonuçlanmadan kesiyordu.
+API_POLL_MAX_TRANSIENT_ERRORS = max(
+    3, min(30, int(os.environ.get("API_POLL_MAX_TRANSIENT_ERRORS", "12")))
 )
 MAX_QUERY_LENGTH = max(32, min(1000, int(os.environ.get("MAX_QUERY_LENGTH", "200"))))
 
@@ -384,7 +390,7 @@ def is_blocked(uid):
     return blocked
 
 
-def check_spam(uid):
+def check_spam(uid, context=""):
     if is_admin(uid):
         return False
     if is_blocked(uid):
@@ -395,6 +401,7 @@ def check_spam(uid):
     with _last_lock:
         last = LAST_ACTION.get(uid, 0)
         if now - last < SPAM_COOLDOWN:
+            record_spam(uid, context or "cooldown")
             return True
         LAST_ACTION[uid] = now
 
@@ -404,6 +411,7 @@ def check_spam(uid):
             arr.popleft()
         arr.append(now)
         if len(arr) > FLOOD_MAX:
+            record_spam(uid, context or "flood")
             return True
 
     return False
@@ -501,6 +509,26 @@ def init_db():
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bot_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS spam_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    username TEXT DEFAULT '',
+                    chat_id INTEGER DEFAULT 0,
+                    action TEXT DEFAULT '',
+                    created_at TEXT DEFAULT ''
+                )
+                """
+            )
 
 
 def ensure_user(uid, username=""):
@@ -540,6 +568,57 @@ def set_user(uid, **kwargs):
     with _db_lock:
         with db() as conn:
             conn.execute(f"UPDATE users SET {cols} WHERE user_id=?", vals)
+
+
+def get_setting(key, default=""):
+    with _db_lock:
+        with db() as conn:
+            row = conn.execute(
+                "SELECT value FROM bot_settings WHERE key=?", (str(key),)
+            ).fetchone()
+            return str(row[0]) if row else str(default)
+
+
+def set_setting(key, value):
+    with _db_lock:
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO bot_settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(key), str(value)),
+            )
+
+
+def daily_rights_enabled():
+    return get_setting("daily_rights_enabled", "0") == "1"
+
+
+def maintenance_enabled():
+    return get_setting("maintenance_mode", "0") == "1"
+
+
+def record_spam(uid, action=""):
+    try:
+        user = get_user(uid)
+        with _db_lock:
+            with db() as conn:
+                conn.execute(
+                    "INSERT INTO spam_logs "
+                    "(user_id, username, chat_id, action, created_at) VALUES(?,?,?,?,?)",
+                    (
+                        int(uid),
+                        user.get("username") or "",
+                        int(uid),
+                        str(action or "flood")[:240],
+                        datetime.now().isoformat(timespec="seconds"),
+                    ),
+                )
+                conn.execute(
+                    "DELETE FROM spam_logs WHERE id NOT IN "
+                    "(SELECT id FROM spam_logs ORDER BY id DESC LIMIT 500)"
+                )
+    except Exception:
+        LOGGER.exception("Spam logu yazılamadı: uid=%s", uid)
 
 
 def is_admin(uid):
@@ -611,17 +690,21 @@ def balance_of(uid):
     return int(get_user(uid).get("balance") or 0)
 
 
-def free_query_available(uid):
-    """Her kullanıcıya yalnızca bir kez verilen hoş geldin sorgusu."""
-    if is_admin(uid):
+def daily_right_available(uid):
+    """Admin panelindeki günlük hak açıksa kullanıcıya günde bir hak verir."""
+    if is_admin(uid) or not daily_rights_enabled():
         return False
-    return int(get_user(uid).get("free_used") or 0) == 0
+    user = get_user(uid)
+    today = date.today().isoformat()
+    if (user.get("free_date") or "") != today:
+        return True
+    return int(user.get("free_used") or 0) < DAILY_RIGHTS_PER_DAY
 
 
 def can_query(uid):
     if is_admin(uid):
         return True
-    if free_query_available(uid):
+    if daily_right_available(uid):
         return True
     if has_premium(uid):
         lim = day_limit_of(uid)
@@ -662,9 +745,14 @@ def use_query(uid):
                 pass
         return True
 
-    # Hoş geldin hakkı, satın alınan bakiyeden önce ve yalnızca bir kez tüketilir.
-    if int(u.get("free_used") or 0) == 0:
-        set_user(uid, free_used=1, total_queries=total)
+    # Günlük hak açıksa, satın alınan bakiyeden önce günde bir kez tüketilir.
+    if daily_right_available(uid):
+        set_user(
+            uid,
+            free_date=today,
+            free_used=1,
+            total_queries=total,
+        )
         return True
 
     if has_premium(uid):
@@ -693,9 +781,10 @@ def status_line(uid):
             f"(her {ADMIN_NOTIFY_EVERY}'de uyarı)"
         )
     parts = [f"💰 Bakiye: <b>{balance_of(uid)}</b>"]
-    parts.append(
-        f"🎁 Hoş geldin hakkı: <b>{'kullanılmadı' if free_query_available(uid) else 'kullanıldı'}</b>"
-    )
+    if daily_rights_enabled():
+        parts.append(
+            f"🎁 Günlük hak: <b>{'hazır' if daily_right_available(uid) else 'kullanıldı'}</b>"
+        )
     if has_premium(uid):
         parts.append(f"💎 Üyelik: <b>{premium_left_text(uid)}</b>")
         lim = day_limit_of(uid)
@@ -725,9 +814,10 @@ def profile_text(uid):
         elif has_premium(uid):
             lines.append("🔍 Bugün: <b>Sınırsız üyelik</b>")
         lines.append(f"💰 İstek bakiyesi: <b>{balance_of(uid)}</b>")
-        lines.append(
-            f"🎁 Hoş geldin hakkı: <b>{'1 adet hazır' if free_query_available(uid) else 'kullanıldı'}</b>"
-        )
+        if daily_rights_enabled():
+            lines.append(
+                f"🎁 Günlük hak: <b>{'1 adet hazır' if daily_right_available(uid) else 'kullanıldı'}</b>"
+            )
         if has_premium(uid):
             lines.append(f"💎 Üyelik bitiş: <b>{premium_left_text(uid)}</b>")
         else:
@@ -816,7 +906,7 @@ def stars_info_text():
         "💎 <b>Telegram Stars ile sorgu hakkı</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
         "🔎 1 hak = 1 arama\n"
-        "🎁 Yeni kullanıcıya 1 ücretsiz sorgu\n"
+        "🎁 Admin panelinden açılırsa günde 1 günlük hak\n"
         "👥 2 arkadaş daveti = +1 sorgu hakkı\n\n"
         "📦 <b>Tek seferlik paketler</b>\n"
         "• 20 istek — <b>105 ⭐</b>\n"
@@ -834,7 +924,7 @@ def referral_text(uid):
     link = f"https://t.me/{BOT_USERNAME}?start={uid}"
     encoded = quote(link, safe="")
     share_url = quote(
-        "TeleStalkZERO'da 1 ücretsiz sorgu hakkını kullan: " + link,
+        "TeleStalkZERO'da sorgu hakkı kazanmak için katıl: " + link,
         safe="",
     )
     u = get_user(uid)
@@ -883,15 +973,50 @@ def paid_users_text():
     return text[:3900]
 
 
+def spam_logs_text():
+    with _db_lock:
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT user_id, username, action, created_at "
+                "FROM spam_logs ORDER BY id DESC LIMIT 50"
+            ).fetchall()
+    if not rows:
+        return (
+            "🚨 <b>Spam logları</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━\n"
+            "Kayıtlı flood/spam olayı yok."
+        )
+    lines = [
+        "🚨 <b>Spam / flood logları</b>",
+        "━━━━━━━━━━━━━━━━━━━━━",
+    ]
+    for row in rows:
+        username = f"@{row['username']}" if row["username"] else "kullanıcı adı yok"
+        lines.append(
+            f"• <code>{row['user_id']}</code> { _esc(username) }\n"
+            f"  🕒 {row['created_at']} · {_esc(row['action'] or 'flood')}"
+        )
+    return "\n".join(lines)[:3900]
+
+
+def notify_admins(text):
+    for admin_id in ADMIN_IDS:
+        try:
+            tg_send_message(admin_id, text)
+        except Exception:
+            LOGGER.exception("Admin bildirimi gönderilemedi: uid=%s", admin_id)
+
+
 # ══════════════════════════════════════════════════════════════
 #  API
 # ══════════════════════════════════════════════════════════════
 def api_headers():
     return {
-        "Authorization": SEARCH_API_KEY,
-        # Yeni panel API'si X-API-Key bekliyor; Authorization eski endpoint
-        # uyumluluğu için korunuyor.
+        # OkoPanel dokümanındaki birincil kimlik doğrulama başlığı.
         "X-API-Key": SEARCH_API_KEY,
+        # Bazı panel sürümleri Bearer biçimini de kabul ediyor. Ham anahtarı
+        # Authorization'a koymak, özellikle anahtar içinde ':' varsa hatalıdır.
+        "Authorization": f"Bearer {SEARCH_API_KEY}",
         "Accept": "application/json",
     }
 
@@ -1027,7 +1152,7 @@ def _poll_again_in(payload, default=None):
     return default
 
 
-def _poll_url(payload):
+def _poll_url(payload, fallback_url=None):
     if not isinstance(payload, dict):
         return None
 
@@ -1041,27 +1166,23 @@ def _poll_url(payload):
             if poll:
                 break
 
-    request_id = None
-    for container in containers:
-        if not isinstance(container, dict):
-            continue
-        request_id = container.get("request_id") or container.get("id")
-        if request_id:
-            break
-    if not poll and request_id:
-        poll = f"/result/{quote(str(request_id), safe='')}"
+    # OkoPanel V2.2 dokümanı ayrı bir result rotası vermiyor; queued yanıt
+    # için aynı /one?query isteğinin birkaç saniye sonra tekrarlanmasını
+    # söylüyor. Sadece sağlayıcı açıkça poll adresi verirse onu kullan.
+    if not poll and fallback_url:
+        poll = fallback_url
     if not poll:
         return None
     poll = str(poll)
     return _api_endpoint(poll)
 
 
-def _resolve_pending(payload):
+def _resolve_pending(payload, fallback_url=None, fallback_params=None):
     """202 pending yanıtını result endpointinden tamamlanana kadar bekler."""
     if not _is_pending(payload):
         return payload
 
-    poll_url = _poll_url(payload)
+    poll_url = _poll_url(payload, fallback_url)
     if not poll_url:
         return {
             "ok": False,
@@ -1070,6 +1191,7 @@ def _resolve_pending(payload):
 
     LOGGER.info("API sonucu pending; result polling başlıyor (maks %.0fs)", API_POLL_MAX_WAIT)
 
+    poll_params = dict(fallback_params or {}) if poll_url == fallback_url else {}
     next_wait = _poll_again_in(payload)
 
     deadline = time.monotonic() + API_POLL_MAX_WAIT
@@ -1083,7 +1205,7 @@ def _resolve_pending(payload):
         try:
             response = _api_get(
                 poll_url,
-                {},
+                poll_params,
                 min(API_TIMEOUT, max(10.0, deadline - time.monotonic())),
             )
             result = _decode_api_response(response)
@@ -1091,47 +1213,48 @@ def _resolve_pending(payload):
                 LOGGER.info("API result polling tamamlandı")
                 return result
             transient_errors = 0
+            # Sağlayıcı yeni bir poll adresi vermediyse aynı endpointte kal.
+            # Dokümante edilmemiş /result/{id} rotasına kendiliğinden geçme;
+            # OkoPanel V2.2 queued yanıtlarını /one isteğini tekrarlayarak
+            # tamamlıyor.
+            next_poll_url = _poll_url(result, fallback_url=poll_url)
+            if next_poll_url:
+                if next_poll_url != poll_url:
+                    poll_params = {}
+                poll_url = next_poll_url
             next_wait = _poll_again_in(result)
         except RetryableAPIError as exc:
             transient_errors += 1
             LOGGER.warning(
                 "Result polling geçici hata (%s/%s): %s",
                 transient_errors,
-                3,
+                API_POLL_MAX_TRANSIENT_ERRORS,
                 str(exc)[:180],
             )
-            if transient_errors >= 3:
-                raise RetryableAPIError(
-                    f"Result endpoint art arda geçici hata verdi: {str(exc)[:140]}",
-                    exc.retry_after,
-                ) from exc
-            next_wait = _backoff_seconds(1, exc.retry_after)
+            # Sonuç endpoint'i hazır olana kadar 502/503/429 döndürebilir.
+            # Bu hatayı arama API'sine taşıyıp kullanıcıya genel timeout vermek
+            # yerine toplam bekleme penceresi içinde tekrar deniyoruz.
+            next_wait = _backoff_seconds(
+                min(transient_errors, 4), exc.retry_after
+            )
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, socket.gaierror) as exc:
             transient_errors += 1
             LOGGER.warning(
                 "Result polling bağlantı hatası (%s/%s): %s",
                 transient_errors,
-                3,
+                API_POLL_MAX_TRANSIENT_ERRORS,
                 type(exc).__name__,
             )
-            if transient_errors >= 3:
-                raise RetryableAPIError(
-                    "Result endpoint bağlantısı art arda başarısız oldu"
-                ) from exc
-            next_wait = API_BACKOFF_BASE
+            next_wait = min(API_BACKOFF_MAX, API_BACKOFF_BASE)
         except requests.exceptions.RequestException as exc:
             transient_errors += 1
             LOGGER.warning(
                 "Result polling isteği başarısız (%s/%s): %s",
                 transient_errors,
-                3,
+                API_POLL_MAX_TRANSIENT_ERRORS,
                 type(exc).__name__,
             )
-            if transient_errors >= 3:
-                raise RetryableAPIError(
-                    "Result endpoint art arda başarısız oldu"
-                ) from exc
-            next_wait = API_BACKOFF_BASE
+            next_wait = min(API_BACKOFF_MAX, API_BACKOFF_BASE)
 
     return {
         "ok": False,
@@ -1148,7 +1271,9 @@ def _backoff_seconds(attempt, retry_after=None):
 
 def _lookup_endpoint(url, params, timeout):
     return _resolve_pending(
-        _decode_api_response(_api_get(url, params, timeout))
+        _decode_api_response(_api_get(url, params, timeout)),
+        fallback_url=url,
+        fallback_params=params,
     )
 
 
@@ -1206,7 +1331,11 @@ def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT
     # meta.kind=telegram döndürür. İşareti kaldırmak sorguyu genel "query"
     # sınıfına düşürüp sağlayıcının yanlış akış metnini göstermesine neden
     # oluyordu. Sayısal Telegram ID'lerine @ eklenmez.
-    if kind == "telegram":
+    if kind == "telegram_id":
+        # /telegramid akışı, kullanıcıdan gelen tg123... biçimini aynen
+        # sağlayıcıya taşır; burada başına @ eklemek yanlış olur.
+        q = q.strip().lower()
+    elif kind == "telegram":
         q = q.strip()
         if q and not q.startswith("@") and not q.isdigit():
             q = f"@{q}"
@@ -1429,6 +1558,7 @@ def format_result(payload: dict, title: str = "Sonuç", service_label: str | Non
 def home_kb(uid):
     mk = InlineKeyboardMarkup(row_width=1)
     mk.add(_btn("🔍 Aramaya Başla", "search_menu", "primary"))
+    mk.add(_btn("📚 Komutlar ve örnekler", "commands", "primary"))
     mk.add(_btn("💎 Stars ile Hak Al", "get_balance_info", "success"))
     mk.add(_btn("👥 Arkadaş Davet Et", "referrals", "primary"))
     row = [_btn("👤 Profil", "profile", "primary")]
@@ -1441,16 +1571,44 @@ def home_kb(uid):
 def search_kb():
     mk = InlineKeyboardMarkup(row_width=2)
     mk.add(
-        _btn("📱 Telefon", "q_phone", "primary"),
+        _btn("🆔 ID", "q_id", "primary"),
         _btn("✈️ Telegram", "q_telegram", "primary"),
     )
     mk.add(
-        _btn("👤 Ad Soyad", "q_fio", "success"),
-        _btn("🔵 VKontakte", "q_vk", "success"),
+        _btn("🆔 Telegram ID", "q_telegram_id", "primary"),
+        _btn("📱 Telefon", "q_phone", "primary"),
     )
     mk.add(
-        _btn("🚗 Araç / Plaka", "q_plate", "danger"),
-        _btn("📧 Email", "q_email", "danger"),
+        _btn("🕵️ Ad Soyad", "q_fio", "success"),
+        _btn("📧 Email", "q_email", "success"),
+    )
+    mk.add(
+        _btn("🚘 VIN", "q_vin", "danger"),
+        _btn("🚗 Plaka", "q_plate", "danger"),
+    )
+    mk.add(
+        _btn("📄 Pasaport", "q_passport", "danger"),
+        _btn("📄 SNILS", "q_snils", "danger"),
+    )
+    mk.add(
+        _btn("🏢 INN", "q_inn", "success"),
+        _btn("🪪 Ehliyet", "q_vu", "success"),
+    )
+    mk.add(
+        _btn("🏚 Adres", "q_address", "primary"),
+        _btn("🏚 Kadastro", "q_cadastral", "primary"),
+    )
+    mk.add(
+        _btn("🌐 IP / Domain", "q_ip", "primary"),
+        _btn("🔵 VK", "q_vk", "success"),
+    )
+    mk.add(
+        _btn("🎵 TikTok", "q_tiktok", "success"),
+        _btn("📸 Instagram", "q_instagram", "success"),
+    )
+    mk.add(
+        _btn("🟠 OK.ru", "q_ok", "success"),
+        _btn("🏷 Etiket", "q_tag", "primary"),
     )
     mk.add(_btn("💎 Stars ile Hak Al", "get_balance_info", "success"))
     mk.add(_btn("◀️ Geri", "home", "primary"))
@@ -1493,97 +1651,185 @@ def referral_kb():
     return mk
 
 
+def commands_text():
+    return (
+        "📚 <b>Komutlar ve kullanım örnekleri</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "🕵️ <b>Kimlik / Kişilik</b>\n"
+        "<code>/adsoyad Ivan Ivanov</code> — ad, soyad, kısmi FİO\n"
+        "<code>/id 123456789</code> — sayısal ID\n\n"
+        "📲 <b>İletişim</b>\n"
+        "<code>/telefon 79123456789</code> — telefon\n"
+        "<code>/email example@example.com</code> — email\n\n"
+        "🚘 <b>Ulaşım</b>\n"
+        "<code>/plaka A123BC777</code> — araç plakası\n"
+        "<code>/vin XTA00000000000000</code> — VIN\n\n"
+        "💬 <b>Sosyal ağlar</b>\n"
+        "<code>/vk vk.com/username</code>\n"
+        "<code>/tiktok tiktok.com/@username</code>\n"
+        "<code>/instagram instagram.com/username</code>\n"
+        "<code>/ok ok.ru/profile/123</code>\n\n"
+        "📟 <b>Telegram</b>\n"
+        "<code>/telegram @username</code> — kullanıcı adı\n"
+        "<code>/telegramid tg123456789</code> — Telegram ID\n"
+        "<i>Telegram ID için tg öneki, sayının telefon sanılmasını azaltır.</i>\n\n"
+        "📄 <b>Belgeler</b>\n"
+        "<code>/vu 9901234567</code> — ehliyet\n"
+        "<code>/passport 4509123456</code> — pasaport\n"
+        "<code>/snils 11223344595</code> — SNILS\n"
+        "<code>/inn 7701234567</code> — INN / şirket\n\n"
+        "🌐 <b>Online izler</b>\n"
+        "<code>/tag meslek şehir</code> — etiket/rehber sorgusu\n"
+        "<code>/ip 8.8.8.8</code> veya <code>/domain example.com</code>\n\n"
+        "🏚 <b>Adres / taşınmaz</b>\n"
+        "<code>/adr Moskova, Lenin 1</code>\n"
+        "<code>/cadastral 77:01:0001001:1234</code>\n\n"
+        "💡 Komutu tek başına yazarsan bot senden değeri ister."
+    )
+
+
+def commands_kb():
+    mk = InlineKeyboardMarkup(row_width=1)
+    mk.add(_btn("🔍 Sorgu menüsünü aç", "search_menu", "primary"))
+    mk.add(_btn("🏠 Ana menü", "home", "primary"))
+    return mk
+
+
+def maintenance_text():
+    return (
+        "🛠 <b>Bakım modu aktif</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "Bot şu anda bakımda. Lütfen daha sonra tekrar deneyin."
+    )
+
+
+def maintenance_guard(msg):
+    """Bakım sırasında yalnızca adminin komut ve sorgu akışını kullanmasına izin verir."""
+    uid = msg.from_user.id
+    if is_admin(uid) or not maintenance_enabled():
+        return False
+    with _state_lock:
+        USER_STATE.pop(uid, None)
+    tg_reply_to(msg, maintenance_text())
+    return True
+
+
 def admin_kb():
     mk = InlineKeyboardMarkup(row_width=1)
     mk.add(_btn("💰 Bakiye Ver", "adm_bal", "success"))
     mk.add(_btn("📅 Üyelik Ver (süre + limit)", "adm_prem", "primary"))
+    daily_label = "✅ Günlük hak: Açık" if daily_rights_enabled() else "⛔ Günlük hak: Kapalı"
+    maintenance_label = "🛠 Bakım modu: Açık" if maintenance_enabled() else "🟢 Bakım modu: Kapalı"
+    mk.add(_btn(daily_label, "adm_daily", "success"))
+    mk.add(_btn(maintenance_label, "adm_maintenance", "danger"))
     mk.add(_btn("🚫 Kullanıcı Banla / Aç", "adm_ban", "danger"))
     mk.add(_btn("💳 Satın Alan Kullanıcılar", "adm_buyers", "primary"))
+    mk.add(_btn("🚨 Spam Logları", "adm_spam", "danger"))
     mk.add(_btn("📊 Kullanıcı Bilgi", "adm_info", "primary"))
     mk.add(_btn("◀️ Geri", "home", "danger"))
     return mk
 
 
+# OkoPanel V2.2'nin belgelenen türleri ve kullanıcıya sunulan yardımcı
+# biçimler. Her buton/komut kendi `kind` değerini korur; sağlayıcıya yine tek
+# ve belgelenmiş GET /one?query=... isteği gönderilir.
 PROMPTS = {
-    "phone": (
-        "📱 <b>Telefon Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
-        "Numarayı gönder.\nÖrnek: <code>79221110500</code>\n\n"
-        "<i>iptal yazarak çık</i>"
-    ),
-    "telegram": (
-        "✈️ <b>Telegram Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
-        "Kullanıcı adı veya ID gönder.\n"
-        "Örnek: <code>@username</code> / <code>123456789</code>\n\n"
-        "<i>iptal yazarak çık</i>"
-    ),
-    "fio": (
-        "👤 <b>Ad Soyad Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
-        "Ad soyad gönder.\nÖrnek: <code>Ivan Ivanov</code>\n\n"
-        "<i>iptal yazarak çık</i>"
-    ),
-    "vk": (
-        "🔵 <b>VKontakte Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
-        "VK link veya id gönder.\n"
-        "Örnek: <code>vk.com/id123</code>\n\n"
-        "<i>iptal yazarak çık</i>"
-    ),
-    "plate": (
-        "🚗 <b>Araç / Plaka Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
-        "Plaka veya VIN gönder.\nÖrnek: <code>A001AA77</code>\n\n"
-        "<i>iptal yazarak çık</i>"
-    ),
-    "email": (
-        "📧 <b>Email Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
-        "E-posta gönder.\nÖrnek: <code>ivanov@mail.ru</code>\n\n"
-        "<i>iptal yazarak çık</i>"
-    ),
+    "id": "🆔 <b>ID Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nTelegram ID veya sayısal ID gönder.\nÖrnek: <code>123456789</code>",
+    "telegram": "✈️ <b>Telegram Kullanıcı Adı</b>\n━━━━━━━━━━━━━━━━━━━━━\n@kullanıcı adını gönder.\nÖrnek: <code>@username</code>",
+    "telegram_id": "🆔 <b>Telegram ID</b>\n━━━━━━━━━━━━━━━━━━━━━\nID'yi <code>tg</code> önekiyle veya düz sayı olarak gönder.\nÖrnek: <code>tg123456789</code>",
+    "phone": "📱 <b>Telefon Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nÜlke koduyla telefon gönder.\nÖrnek: <code>79123456789</code>",
+    "fio": "🕵️ <b>Ad Soyad / FİO</b>\n━━━━━━━━━━━━━━━━━━━━━\nTam veya kısmi ad-soyad gönder.\nÖrnek: <code>Ivan Ivanov</code>",
+    "email": "📧 <b>Email Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nE-posta adresi gönder.\nÖrnek: <code>example@example.com</code>",
+    "vin": "🚘 <b>VIN Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\n17 karakterlik VIN gönder.\nÖrnek: <code>XTA00000000000000</code>",
+    "plate": "🚗 <b>Plaka Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nAraç plakasını gönder.\nÖrnek: <code>A123BC777</code>",
+    "passport": "📄 <b>Pasaport Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nPasaport numarasını gönder.\nÖrnek: <code>4509123456</code>",
+    "snils": "📄 <b>SNILS Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nSNILS numarasını gönder.\nÖrnek: <code>11223344595</code>",
+    "inn": "🏢 <b>INN / Vergi Kimliği</b>\n━━━━━━━━━━━━━━━━━━━━━\nINN veya şirket vergi numarasını gönder.\nÖrnek: <code>7701234567</code>",
+    "vu": "🪪 <b>Ehliyet Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nEhliyet numarasını gönder.\nÖrnek: <code>9901234567</code>",
+    "address": "🏚 <b>Adres Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nŞehir ve adres gönder.\nÖrnek: <code>Moskova, Lenin 1</code>",
+    "cadastral": "🏚 <b>Kadastro Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nKadastro numarasını gönder.\nÖrnek: <code>77:01:0001001:1234</code>",
+    "ip": "🌐 <b>IP / Domain Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nIP veya alan adı gönder.\nÖrnek: <code>8.8.8.8</code> ya da <code>example.com</code>",
+    "vk": "🔵 <b>VKontakte Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nVK kullanıcı adı, link veya ID gönder.\nÖrnek: <code>vk.com/username</code>",
+    "tiktok": "🎵 <b>TikTok Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nTikTok kullanıcı adı veya link gönder.\nÖrnek: <code>tiktok.com/@username</code>",
+    "instagram": "📸 <b>Instagram Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nInstagram kullanıcı adı veya link gönder.\nÖrnek: <code>instagram.com/username</code>",
+    "ok": "🟠 <b>OK.ru Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nOK.ru profil linki veya ID gönder.\nÖrnek: <code>ok.ru/profile/123</code>",
+    "tag": "🏷 <b>Etiket / Telefon Rehberi</b>\n━━━━━━━━━━━━━━━━━━━━━\nMeslek, şehir veya anahtar kelime gönder.\nÖrnek: <code>doktor Ankara</code>",
 }
 
 TITLES = {
-    "phone": "Telefon",
+    "id": "ID",
     "telegram": "Telegram",
+    "telegram_id": "Telegram ID",
+    "phone": "Telefon",
     "fio": "Ad Soyad",
-    "vk": "VKontakte",
-    "plate": "Araç / Plaka",
     "email": "Email",
+    "vin": "VIN",
+    "plate": "Plaka",
+    "passport": "Pasaport",
+    "snils": "SNILS",
+    "inn": "INN",
+    "vu": "Ehliyet",
+    "address": "Adres",
+    "cadastral": "Kadastro",
+    "ip": "IP / Domain",
+    "vk": "VKontakte",
+    "tiktok": "TikTok",
+    "instagram": "Instagram",
+    "ok": "OK.ru",
+    "tag": "Etiket",
 }
 
-SERVICE_NAMES = {
-    "phone": "Telefon",
-    "telegram": "Telegram",
-    "fio": "Ad Soyad",
-    "vk": "VKontakte",
-    "plate": "Araç",
-    "email": "Email",
-}
+SERVICE_NAMES = dict(TITLES)
 
 # Buton akışına ek olarak her servis doğrudan Telegram komutuyla da
-# başlatılabilir. Komutlar sağlayıcıya ayrı endpoint dayatmaz; OkoPanel'in
-# dokümante ettiği tek /one endpoint'ine doğru sorgu türü ve biçimiyle gider.
+# başlatılabilir. Alias'lar aynı işlevi paylaşır; sonuç etiketi seçilen
+# servise göre sabit kalır.
 SEARCH_COMMANDS = {
-    "telefon": "phone",
-    "phone": "phone",
+    "id": "id",
     "telegram": "telegram",
     "tg": "telegram",
+    "telegramid": "telegram_id",
+    "tgid": "telegram_id",
+    "telefon": "phone",
+    "phone": "phone",
     "adsoyad": "fio",
     "fio": "fio",
-    "vk": "vk",
-    "vkontakte": "vk",
-    "plaka": "plate",
-    "plate": "plate",
-    "arac": "plate",
     "email": "email",
     "eposta": "email",
     "mail": "email",
+    "vin": "vin",
+    "plaka": "plate",
+    "plate": "plate",
+    "arac": "plate",
+    "passport": "passport",
+    "pasaport": "passport",
+    "snils": "snils",
+    "inn": "inn",
+    "vu": "vu",
+    "ehliyet": "vu",
+    "adres": "address",
+    "address": "address",
+    "adr": "address",
+    "cadastral": "cadastral",
+    "kadastral": "cadastral",
+    "kadastro": "cadastral",
+    "ip": "ip",
+    "domain": "ip",
+    "site": "ip",
+    "vk": "vk",
+    "vkontakte": "vk",
+    "tiktok": "tiktok",
+    "instagram": "instagram",
+    "ok": "ok",
+    "odnoklassniki": "ok",
+    "tag": "tag",
+    "etiket": "tag",
 }
 
 PRIMARY_SEARCH_COMMANDS = (
-    "telefon",
-    "telegram",
-    "adsoyad",
-    "vk",
-    "plaka",
-    "email",
+    "id", "telegram", "telegramid", "telefon", "adsoyad", "email", "vin",
+    "plaka", "passport", "snils", "inn", "vu", "adres", "cadastral", "ip",
+    "vk", "tiktok", "instagram", "ok", "tag",
 )
 
 
@@ -1704,7 +1950,7 @@ def _process_search_query(msg, kind, text):
         )
         return
 
-    if check_spam(uid):
+    if check_spam(uid, f"{kind}:{text[:120]}"):
         spam_warn(msg.chat.id)
         return
 
@@ -1717,11 +1963,38 @@ def _process_search_query(msg, kind, text):
         )
         return
 
-    if kind == "vk":
+    if kind == "telegram_id":
+        raw_id = text.strip().lower()
+        if raw_id.startswith("tg"):
+            raw_id = raw_id[2:]
+        raw_id = re.sub(r"[^0-9]", "", raw_id)
+        if not raw_id:
+            tg_reply_to(
+                msg,
+                "❌ Telegram ID yalnızca rakamlardan oluşmalı. Örnek: <code>tg123456789</code>",
+                reply_markup=search_kb(),
+            )
+            return
+        # OkoPanel biçim tablosu, tg önekini Telegram ID'yi telefon
+        # numarasından ayıran pratik bir giriş biçimi olarak kullanır.
+        api_kind, q = "telegram_id", f"tg{raw_id}"
+    elif kind == "vk":
         api_kind = None
         q = text
         if not re.search(r"vk\.(com|ru)", q, re.I):
             q = f"vk.com/id{q}" if q.isdigit() else f"vk.com/{q.lstrip('@')}"
+    elif kind == "tiktok":
+        api_kind = None
+        q = text if "tiktok.com" in text.lower() else f"tiktok.com/@{text.lstrip('@')}"
+    elif kind == "instagram":
+        api_kind = None
+        q = text if "instagram.com" in text.lower() else f"instagram.com/{text.lstrip('@')}"
+    elif kind == "ok":
+        api_kind = None
+        q = text if "ok.ru" in text.lower() else f"ok.ru/{text.lstrip('@')}"
+    elif kind == "tag":
+        api_kind = None
+        q = text
     elif kind == "plate":
         clean = re.sub(r"\s+", "", text)
         if len(clean) >= 11 and re.match(r"^[A-HJ-NPR-Z0-9]+$", clean, re.I):
@@ -1729,9 +2002,35 @@ def _process_search_query(msg, kind, text):
         else:
             api_kind, q = "plate", text
     elif kind == "telegram":
-        api_kind, q = "telegram", text
+        if text.isdigit():
+            # Telegram butonuna sayı girildiğinde sağlayıcı bunu telefonla
+            # karıştırabiliyor. Telegram ID akışı, açık tg öneki kullanır.
+            api_kind, q = "telegram_id", f"tg{text}"
+        else:
+            api_kind, q = "telegram", text
+    elif kind == "phone":
+        api_kind = "phone"
+        # Doküman telefonları ülke koduyla yalnızca rakam olarak örnekliyor;
+        # +, boşluk ve parantezleri sağlayıcıya göndermiyoruz.
+        q = re.sub(r"[^0-9]", "", text)
+        if q.startswith("00"):
+            q = q[2:]
+    elif kind == "email":
+        api_kind = "email"
+        q = text.lower()
     else:
-        api_kind, q = kind, text
+        api_kind, q = (kind if kind in {
+            "phone", "fio", "email", "vin", "passport", "snils", "inn",
+            "vu", "address", "cadastral", "ip",
+        } else None), text
+
+    if not q:
+        tg_reply_to(
+            msg,
+            "❌ Bu servis için geçerli bir değer gönder.",
+            reply_markup=search_kb(),
+        )
+        return
 
     service_title = SERVICE_NAMES.get(kind, "Sorgu")
     init_text = (
@@ -1805,6 +2104,8 @@ def cmd_start(msg):
 
     if is_blocked(uid):
         return
+    if maintenance_guard(msg):
+        return
 
     with _state_lock:
         USER_STATE.pop(uid, None)
@@ -1863,18 +2164,22 @@ def cmd_status(msg):
     ensure_user(uid, msg.from_user.username or "")
     if is_blocked(uid):
         return
+    if maintenance_guard(msg):
+        return
     tg_send_message(msg.chat.id, profile_text(uid), reply_markup=profile_kb(uid))
 
 
 @bot.message_handler(commands=["terms"])
 @safe_handler
 def cmd_terms(msg):
+    if maintenance_guard(msg):
+        return
     tg_send_message(
         msg.chat.id,
         "📄 <b>Kullanım ve ödeme koşulları</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n"
         "• 1 sorgu hakkı, 1 başarılı arama içindir.\n"
-        "• Yeni kullanıcıya 1 ücretsiz sorgu hakkı verilir.\n"
+        "• Günlük hak yalnızca admin panelinden aktif edilirse günde 1 kez verilir.\n"
         "• Paketler Telegram Stars (XTR) ile satılır.\n"
         "• Ödeme yalnızca Telegram'ın başarılı ödeme bildirimi geldikten sonra hesaba tanımlanır.\n"
         "• Dijital sorgu hakları kullanıldığında iade/itiraz için destek hesabına yazın.\n\n"
@@ -1886,6 +2191,8 @@ def cmd_terms(msg):
 @bot.message_handler(commands=["paysupport"])
 @safe_handler
 def cmd_pay_support(msg):
+    if maintenance_guard(msg):
+        return
     tg_send_message(
         msg.chat.id,
         "💬 <b>Ödeme desteği</b>\n"
@@ -1898,20 +2205,17 @@ def cmd_pay_support(msg):
 @bot.message_handler(commands=["help"])
 @safe_handler
 def cmd_help(msg):
-    tg_send_message(
-        msg.chat.id,
-        "📚 <b>Komutlar</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━\n"
-        "<code>/telefon</code> veya <code>/phone</code> — Telefon\n"
-        "<code>/telegram</code> veya <code>/tg</code> — Telegram\n"
-        "<code>/adsoyad</code> veya <code>/fio</code> — Ad Soyad\n"
-        "<code>/vk</code> — VKontakte\n"
-        "<code>/plaka</code> veya <code>/plate</code> — Araç / Plaka\n"
-        "<code>/email</code> veya <code>/mail</code> — Email\n\n"
-        "Komutu tek başına gönderip sonra değeri yazabilir ya da aynı satırda\n"
-        "<code>/telegram @kullanici</code> şeklinde kullanabilirsin.",
-        reply_markup=home_kb(msg.from_user.id),
-    )
+    if maintenance_guard(msg):
+        return
+    tg_send_message(msg.chat.id, commands_text(), reply_markup=commands_kb())
+
+
+@bot.message_handler(commands=["komutlar"])
+@safe_handler
+def cmd_commands(msg):
+    if maintenance_guard(msg):
+        return
+    tg_send_message(msg.chat.id, commands_text(), reply_markup=commands_kb())
 
 
 @bot.message_handler(commands=list(SEARCH_COMMANDS))
@@ -1928,13 +2232,15 @@ def cmd_direct_search(msg):
     ensure_user(uid, msg.from_user.username or "")
     if is_blocked(uid):
         return
+    if maintenance_guard(msg):
+        return
     if not can_query(uid):
         tg_reply_to(
             msg,
             "❌ <b>Sorgulamaya hakkın yok!</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━\n"
             f"{status_line(uid)}\n\n"
-            "Ücretsiz hakkın bitti. Stars ile paket alabilir veya arkadaş davet edebilirsin.",
+            "Günlük hakkın veya bakiyen yok. Stars ile paket alabilir ya da arkadaş davet edebilirsin.",
             reply_markup=stars_kb(),
         )
         return
@@ -1952,16 +2258,35 @@ def cmd_direct_search(msg):
 
 def register_bot_commands():
     """Telegram'ın komut menüsünde arama türlerini ayrı gösterir."""
+    descriptions = {
+        "id": "Sayısal ID sorgusu",
+        "telegram": "Telegram kullanıcı adı",
+        "telegramid": "Telegram ID sorgusu",
+        "telefon": "Telefon sorgusu",
+        "adsoyad": "Ad soyad sorgusu",
+        "email": "Email sorgusu",
+        "vin": "VIN sorgusu",
+        "plaka": "Plaka sorgusu",
+        "passport": "Pasaport sorgusu",
+        "snils": "SNILS sorgusu",
+        "inn": "INN sorgusu",
+        "vu": "Ehliyet sorgusu",
+        "adr": "Adres sorgusu",
+        "cadastral": "Kadastro sorgusu",
+        "ip": "IP veya domain sorgusu",
+        "vk": "VKontakte sorgusu",
+        "tiktok": "TikTok sorgusu",
+        "instagram": "Instagram sorgusu",
+        "ok": "OK.ru sorgusu",
+        "tag": "Etiket/rehber sorgusu",
+    }
     commands = [
         types.BotCommand("start", "Başlangıç menüsü"),
         types.BotCommand("help", "Komutları göster"),
-        types.BotCommand("telefon", "Telefon sorgusu"),
-        types.BotCommand("telegram", "Telegram sorgusu"),
-        types.BotCommand("adsoyad", "Ad soyad sorgusu"),
-        types.BotCommand("vk", "VKontakte sorgusu"),
-        types.BotCommand("plaka", "Araç veya plaka sorgusu"),
-        types.BotCommand("email", "Email sorgusu"),
+        types.BotCommand("komutlar", "Örnekleri göster"),
+        *(types.BotCommand(name, description) for name, description in descriptions.items()),
         types.BotCommand("profil", "Profil ve bakiye"),
+        types.BotCommand("terms", "Kullanım koşulları"),
     ]
     try:
         bot.set_my_commands(commands)
@@ -2065,6 +2390,15 @@ def on_successful_payment(msg):
         tg_send_message(uid, "ℹ️ Bu ödeme daha önce hesabına işlendi.", reply_markup=home_kb(uid))
         return
 
+    username = msg.from_user.username or "kullanıcı adı yok"
+    notify_admins(
+        "💳 <b>Yeni Stars satın alımı</b>\n"
+        f"👤 ID: <code>{uid}</code>\n"
+        f"🔗 Kullanıcı: @{_esc(username)}\n"
+        f"📦 Paket: <b>{_esc(offer['title'])}</b>\n"
+        f"💎 Tutar: <b>{stars} ⭐</b>"
+    )
+
     if offer["kind"] == "pack":
         new_balance = add_balance(uid, offer["credits"])
         tg_send_message(
@@ -2092,6 +2426,8 @@ def on_callback(call):
     uid = call.from_user.id
     data = call.data or ""
     ensure_user(uid, call.from_user.username or "")
+    cid = call.message.chat.id
+    mid = call.message.message_id
 
     def ack(t=None):
         try:
@@ -2103,14 +2439,16 @@ def on_callback(call):
         ack("🚫 Erişimin engellendi")
         return
 
-    if check_spam(uid):
+    if maintenance_enabled() and not is_admin(uid):
+        ack("🛠 Bakım modu")
+        tg_send_message(cid, maintenance_text())
+        return
+
+    if check_spam(uid, f"callback:{data[:120]}"):
         ack("🚫 Çok hızlı! Biraz bekle.")
         return
 
     ack()
-
-    cid = call.message.chat.id
-    mid = call.message.message_id
 
     # ── Ana menü ──
     if data == "home":
@@ -2144,6 +2482,15 @@ def on_callback(call):
             )
         except Exception:
             tg_send_message(cid, "🔍 Arama menüsü", reply_markup=search_kb())
+        return
+
+    if data == "commands":
+        try:
+            tg_edit_message_text(
+                commands_text(), cid, mid, reply_markup=commands_kb()
+            )
+        except Exception:
+            tg_send_message(cid, commands_text(), reply_markup=commands_kb())
         return
 
     # ── Telegram Stars ile bakiye / abonelik ──
@@ -2184,11 +2531,42 @@ def on_callback(call):
         try:
             tg_edit_message_text(
                 "🛡 <b>Admin Panel</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
+                f"Günlük hak: <b>{'Açık' if daily_rights_enabled() else 'Kapalı'}</b>\n"
+                f"Bakım modu: <b>{'Açık' if maintenance_enabled() else 'Kapalı'}</b>\n\n"
                 "Sadece sana özel işlemler:",
                 cid, mid, reply_markup=admin_kb(),
             )
         except Exception:
             tg_send_message(cid, "🛡 Admin Panel", reply_markup=admin_kb())
+        return
+
+    if data == "adm_daily":
+        if not is_admin(uid):
+            return
+        enabled = not daily_rights_enabled()
+        set_setting("daily_rights_enabled", "1" if enabled else "0")
+        tg_edit_message_text(
+            "🛡 <b>Admin Panel</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Günlük hak <b>{'aktif edildi' if enabled else 'kapatıldı'}</b>.",
+            cid,
+            mid,
+            reply_markup=admin_kb(),
+        )
+        return
+
+    if data == "adm_maintenance":
+        if not is_admin(uid):
+            return
+        enabled = not maintenance_enabled()
+        set_setting("maintenance_mode", "1" if enabled else "0")
+        tg_edit_message_text(
+            "🛡 <b>Admin Panel</b>\n━━━━━━━━━━━━━━━━━━━━━\n"
+            f"Bakım modu <b>{'aktif edildi' if enabled else 'kapatıldı'}</b>.\n"
+            "Bakım açıkken yalnızca admin komutları çalışır.",
+            cid,
+            mid,
+            reply_markup=admin_kb(),
+        )
         return
 
     if data == "adm_bal":
@@ -2246,6 +2624,12 @@ def on_callback(call):
         tg_send_message(cid, paid_users_text(), reply_markup=back_kb("admin_panel"))
         return
 
+    if data == "adm_spam":
+        if not is_admin(uid):
+            return
+        tg_send_message(cid, spam_logs_text(), reply_markup=back_kb("admin_panel"))
+        return
+
     if data == "adm_info":
         if not is_admin(uid):
             return
@@ -2270,7 +2654,7 @@ def on_callback(call):
                 "❌ <b>Sorgulamaya hakkın yok!</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━━\n"
                 f"{status_line(uid)}\n\n"
-                "Ücretsiz hakkın bitti. Stars ile paket alabilir veya arkadaş davet edebilirsin.",
+                "Günlük hakkın veya bakiyen yok. Stars ile paket alabilir ya da arkadaş davet edebilirsin.",
                 reply_markup=stars_kb(),
             )
             return
@@ -2291,6 +2675,8 @@ def on_text(msg):
     ensure_user(uid, msg.from_user.username or "")
 
     if is_blocked(uid):
+        return
+    if maintenance_guard(msg):
         return
 
     with _state_lock:
