@@ -886,6 +886,9 @@ def paid_users_text():
 def api_headers():
     return {
         "Authorization": SEARCH_API_KEY,
+        # Yeni panel API'si X-API-Key bekliyor; Authorization eski endpoint
+        # uyumluluğu için korunuyor.
+        "X-API-Key": SEARCH_API_KEY,
         "Accept": "application/json",
     }
 
