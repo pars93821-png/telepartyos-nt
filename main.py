@@ -1202,12 +1202,14 @@ def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT
     retries = max(0, min(4, int(retries)))
 
     q = query
-    # OkoPanel dokümanındaki Telegram örneği kullanıcı adını @ olmadan
-    # gönderiyor. Menüden gelen @ işaretini yalnızca sağlayıcıya giderken
-    # kaldırıyoruz; böylece eski /lookup akışındaki yanlış sınıflandırma
-    # mesajı yeni endpoint'e taşınmıyor.
+    # OkoPanel, Telegram kullanıcı adını @ işaretiyle verdiğimizde
+    # meta.kind=telegram döndürür. İşareti kaldırmak sorguyu genel "query"
+    # sınıfına düşürüp sağlayıcının yanlış akış metnini göstermesine neden
+    # oluyordu. Sayısal Telegram ID'lerine @ eklenmez.
     if kind == "telegram":
-        q = q.lstrip("@")
+        q = q.strip()
+        if q and not q.startswith("@") and not q.isdigit():
+            q = f"@{q}"
 
     for attempt in range(1, retries + 2):
         try:
@@ -1284,6 +1286,36 @@ def _esc(s):
     return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _has_material_result(data: dict) -> bool:
+    """Sağlayıcı yalnızca giriş/başlangıç notu döndürdüyse veri sayma."""
+    if not isinstance(data, dict):
+        return bool(data)
+
+    for key in (
+        "main",
+        "profile_all",
+        "addresses",
+        "social_profiles",
+        "banks",
+        "phonebook_names",
+        "crossings",
+        "phone_reviews",
+        "tg",
+        "account",
+        "countries",
+        "report_meta",
+    ):
+        if data.get(key):
+            return True
+
+    for base in data.get("bases") or []:
+        if not isinstance(base, dict):
+            continue
+        if any(base.get(key) for key in ("records", "entries")):
+            return True
+    return False
+
+
 def format_result(payload: dict, title: str = "Sonuç", service_label: str | None = None) -> str:
     if not payload:
         return "❌ Boş yanıt."
@@ -1302,6 +1334,9 @@ def format_result(payload: dict, title: str = "Sonuç", service_label: str | Non
             if key not in meta and raw_data.get(key) is not None:
                 meta[key] = raw_data[key]
     msg = payload.get("message") or data.get("message") or ""
+    has_material = _has_material_result(data)
+    if not has_material:
+        msg = "Kullanılabilir kayıt bulunamadı"
 
     lines = [f"🔎 <b>{_esc(title)}</b>", "━━━━━━━━━━━━━━━━━━━━━"]
     if meta.get("query"):
@@ -1328,10 +1363,16 @@ def format_result(payload: dict, title: str = "Sonuç", service_label: str | Non
             lines.append(f"• <b>{_esc(k)}:</b> {_esc(v)}")
 
     bases = data.get("bases") or []
-    if bases:
+    printable_bases = [
+        base
+        for base in bases[:8]
+        if isinstance(base, dict)
+        and any(base.get(key) for key in ("records", "entries"))
+    ]
+    if printable_bases:
         lines.append("")
         lines.append("<b>🗂 Kaynaklar</b>")
-        for b in bases[:8]:
+        for b in printable_bases:
             name = b.get("name") or "Kaynak"
             lines.append(f"\n🔹 <b>{_esc(name)}</b>")
             for key in ("records", "entries"):
@@ -1348,6 +1389,13 @@ def format_result(payload: dict, title: str = "Sonuç", service_label: str | Non
                         lines.append(f"  · {_esc(rec)}")
             for inf in (b.get("info") or [])[:8]:
                 lines.append(f"  · {_esc(inf)}")
+
+    if not has_material:
+        lines.append("")
+        lines.append(
+            "⚠️ Sağlayıcı bu sorgu için yalnızca başlangıç/giriş mesajı döndürdü; "
+            "kullanılabilir Telegram kaydı bulunamadı."
+        )
 
     profile = data.get("profile_all") or []
     if profile:
@@ -2181,7 +2229,7 @@ def on_text(msg):
         else:
             api_kind, q = "plate", text
     elif kind == "telegram":
-        api_kind, q = "telegram", text.lstrip("@")
+        api_kind, q = "telegram", text.strip()
     else:
         api_kind, q = kind, text
 
