@@ -1557,6 +1557,35 @@ SERVICE_NAMES = {
     "email": "Email",
 }
 
+# Buton akışına ek olarak her servis doğrudan Telegram komutuyla da
+# başlatılabilir. Komutlar sağlayıcıya ayrı endpoint dayatmaz; OkoPanel'in
+# dokümante ettiği tek /one endpoint'ine doğru sorgu türü ve biçimiyle gider.
+SEARCH_COMMANDS = {
+    "telefon": "phone",
+    "phone": "phone",
+    "telegram": "telegram",
+    "tg": "telegram",
+    "adsoyad": "fio",
+    "fio": "fio",
+    "vk": "vk",
+    "vkontakte": "vk",
+    "plaka": "plate",
+    "plate": "plate",
+    "arac": "plate",
+    "email": "email",
+    "eposta": "email",
+    "mail": "email",
+}
+
+PRIMARY_SEARCH_COMMANDS = (
+    "telefon",
+    "telegram",
+    "adsoyad",
+    "vk",
+    "plaka",
+    "email",
+)
+
 
 # ══════════════════════════════════════════════════════════════
 #  CANLI YÜKLEME ANİMASYONU (100'e kadar, ~30 saniye)
@@ -1649,6 +1678,124 @@ def live_loading(chat_id, message_id, service_title, query_text, stop_event):
 # ══════════════════════════════════════════════════════════════
 #  HANDLERS
 # ══════════════════════════════════════════════════════════════
+def _process_search_query(msg, kind, text):
+    """Seçilen servis için tek bir sorguyu çalıştırır.
+
+    Hem buton akışı hem de /telefon, /telegram gibi doğrudan komutlar aynı
+    fonksiyonu kullanır; böylece bir komutun sorgusu başka servis akışına
+    düşmez.
+    """
+    uid = msg.from_user.id
+
+    with _state_lock:
+        USER_STATE.pop(uid, None)
+
+    if kind not in PROMPTS:
+        tg_reply_to(msg, "❌ Bilinmeyen sorgu türü.", reply_markup=search_kb())
+        return
+
+    if not can_query(uid):
+        tg_reply_to(
+            msg,
+            "❌ Sorgulamaya hakkın yok.\n"
+            + status_line(uid)
+            + "\n\nStars ile paket alabilir veya arkadaş davet edebilirsin.",
+            reply_markup=stars_kb(),
+        )
+        return
+
+    if check_spam(uid):
+        spam_warn(msg.chat.id)
+        return
+
+    text = (text or "").strip()
+    if not text or len(text) > MAX_QUERY_LENGTH:
+        tg_reply_to(
+            msg,
+            f"❌ Sorgu boş olamaz ve en fazla {MAX_QUERY_LENGTH} karakter olabilir.",
+            reply_markup=search_kb(),
+        )
+        return
+
+    if kind == "vk":
+        api_kind = None
+        q = text
+        if not re.search(r"vk\.(com|ru)", q, re.I):
+            q = f"vk.com/id{q}" if q.isdigit() else f"vk.com/{q.lstrip('@')}"
+    elif kind == "plate":
+        clean = re.sub(r"\s+", "", text)
+        if len(clean) >= 11 and re.match(r"^[A-HJ-NPR-Z0-9]+$", clean, re.I):
+            api_kind, q = "vin", clean
+        else:
+            api_kind, q = "plate", text
+    elif kind == "telegram":
+        api_kind, q = "telegram", text
+    else:
+        api_kind, q = kind, text
+
+    service_title = SERVICE_NAMES.get(kind, "Sorgu")
+    init_text = (
+        f"🔍 <b>{service_title}</b>\n"
+        f"▱▱▱▱▱▱▱▱▱▱▱▱▱▱  <b>0%</b> — başlatılıyor\n"
+        f"➤ Запрос: <code>{_esc(q)}</code>"
+    )
+    loading_msg = tg_send_message(msg.chat.id, init_text)
+
+    stop_evt = threading.Event()
+    anim_thread = None
+    if loading_msg:
+        anim_thread = threading.Thread(
+            target=live_loading,
+            args=(loading_msg.chat.id, loading_msg.message_id, service_title, q, stop_evt),
+            daemon=True,
+        )
+        anim_thread.start()
+
+    api_future = API_EXECUTOR.submit(api_lookup, q, api_kind)
+    try:
+        result = api_future.result(timeout=API_TOTAL_TIMEOUT)
+    except FutureTimeoutError:
+        api_future.cancel()
+        LOGGER.warning("API toplam zaman aşımına ulaştı")
+        result = {"ok": False, "error": "API yanıt süresi doldu; lütfen daha sonra tekrar deneyin."}
+    except Exception:
+        LOGGER.exception("API worker hatası")
+        result = {"ok": False, "error": "API worker hatası"}
+    finally:
+        stop_evt.set()
+        if anim_thread:
+            anim_thread.join(timeout=2)
+
+    if result.get("ok"):
+        use_query(uid)
+
+    body = format_result(
+        result,
+        TITLES.get(kind, "Sonuç"),
+        service_label=SERVICE_NAMES.get(kind, TITLES.get(kind, "Sorgu")),
+    )
+    body += f"\n\n{status_line(uid)}"
+
+    if loading_msg:
+        edited = tg_edit_message_text(
+            body,
+            loading_msg.chat.id,
+            loading_msg.message_id,
+            reply_markup=search_kb(),
+        )
+        if edited is None:
+            tg_send_message(msg.chat.id, body, reply_markup=search_kb())
+    else:
+        tg_send_message(msg.chat.id, body, reply_markup=search_kb())
+
+    if loading_msg:
+        with _progress_lock:
+            _PROGRESS_LAST_TEXT.pop(
+                (loading_msg.chat.id, loading_msg.message_id),
+                None,
+            )
+
+
 @bot.message_handler(commands=["start", "menu"])
 @safe_handler
 def cmd_start(msg):
@@ -1746,6 +1893,80 @@ def cmd_pay_support(msg):
         f"{CONTACT_ADMIN}",
         reply_markup=home_kb(msg.from_user.id),
     )
+
+
+@bot.message_handler(commands=["help"])
+@safe_handler
+def cmd_help(msg):
+    tg_send_message(
+        msg.chat.id,
+        "📚 <b>Komutlar</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━\n"
+        "<code>/telefon</code> veya <code>/phone</code> — Telefon\n"
+        "<code>/telegram</code> veya <code>/tg</code> — Telegram\n"
+        "<code>/adsoyad</code> veya <code>/fio</code> — Ad Soyad\n"
+        "<code>/vk</code> — VKontakte\n"
+        "<code>/plaka</code> veya <code>/plate</code> — Araç / Plaka\n"
+        "<code>/email</code> veya <code>/mail</code> — Email\n\n"
+        "Komutu tek başına gönderip sonra değeri yazabilir ya da aynı satırda\n"
+        "<code>/telegram @kullanici</code> şeklinde kullanabilirsin.",
+        reply_markup=home_kb(msg.from_user.id),
+    )
+
+
+@bot.message_handler(commands=list(SEARCH_COMMANDS))
+@safe_handler
+def cmd_direct_search(msg):
+    """Her arama türünü kendi Telegram komutuyla başlatır."""
+    token = (msg.text or "").split(maxsplit=1)[0]
+    command = token.split("@", 1)[0].lstrip("/").lower()
+    kind = SEARCH_COMMANDS.get(command)
+    if not kind:
+        return
+
+    uid = msg.from_user.id
+    ensure_user(uid, msg.from_user.username or "")
+    if is_blocked(uid):
+        return
+    if not can_query(uid):
+        tg_reply_to(
+            msg,
+            "❌ <b>Sorgulamaya hakkın yok!</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━\n"
+            f"{status_line(uid)}\n\n"
+            "Ücretsiz hakkın bitti. Stars ile paket alabilir veya arkadaş davet edebilirsin.",
+            reply_markup=stars_kb(),
+        )
+        return
+
+    parts = (msg.text or "").split(maxsplit=1)
+    query = parts[1].strip() if len(parts) > 1 else ""
+    if query:
+        _process_search_query(msg, kind, query)
+        return
+
+    with _state_lock:
+        USER_STATE[uid] = {"action": kind}
+    tg_reply_to(msg, PROMPTS[kind], reply_markup=back_kb("search_menu"))
+
+
+def register_bot_commands():
+    """Telegram'ın komut menüsünde arama türlerini ayrı gösterir."""
+    commands = [
+        types.BotCommand("start", "Başlangıç menüsü"),
+        types.BotCommand("help", "Komutları göster"),
+        types.BotCommand("telefon", "Telefon sorgusu"),
+        types.BotCommand("telegram", "Telegram sorgusu"),
+        types.BotCommand("adsoyad", "Ad soyad sorgusu"),
+        types.BotCommand("vk", "VKontakte sorgusu"),
+        types.BotCommand("plaka", "Araç veya plaka sorgusu"),
+        types.BotCommand("email", "Email sorgusu"),
+        types.BotCommand("profil", "Profil ve bakiye"),
+    ]
+    try:
+        bot.set_my_commands(commands)
+    except Exception:
+        LOGGER.exception("Telegram komut menüsü güncellenemedi")
 
 
 def send_star_offer(chat_id, offer_key):
@@ -2190,114 +2411,13 @@ def on_text(msg):
         return
 
     # ── Arama ──
-    with _state_lock:
-        USER_STATE.pop(uid, None)
-
-    if not can_query(uid):
-        tg_reply_to(
-            msg,
-            "❌ Sorgulamaya hakkın yok.\n"
-            + status_line(uid)
-            + "\n\nStars ile paket alabilir veya arkadaş davet edebilirsin.",
-            reply_markup=stars_kb(),
-        )
-        return
-
-    if check_spam(uid):
-        spam_warn(msg.chat.id)
-        return
-
-    if not text or len(text) > MAX_QUERY_LENGTH:
-        tg_reply_to(
-            msg,
-            f"❌ Sorgu boş olamaz ve en fazla {MAX_QUERY_LENGTH} karakter olabilir.",
-            reply_markup=search_kb(),
-        )
-        return
-
-    kind = action
-
-    if kind == "vk":
-        api_kind = None
-        q = text
-        if not re.search(r"vk\.(com|ru)", q, re.I):
-            q = f"vk.com/id{q}" if q.isdigit() else f"vk.com/{q.lstrip('@')}"
-    elif kind == "plate":
-        clean = re.sub(r"\s+", "", text)
-        if len(clean) >= 11 and re.match(r"^[A-HJ-NPR-Z0-9]+$", clean, re.I):
-            api_kind, q = "vin", clean
-        else:
-            api_kind, q = "plate", text
-    elif kind == "telegram":
-        api_kind, q = "telegram", text.strip()
-    else:
-        api_kind, q = kind, text
-
-    # ── Canlı yükleme animasyonu ──
-    service_title = SERVICE_NAMES.get(kind, "Sorgu")
-    init_text = (
-        f"🔍 <b>{service_title}</b>\n"
-        f"▱▱▱▱▱▱▱▱▱▱▱▱▱▱  <b>0%</b> — başlatılıyor\n"
-        f"➤ Запрос: <code>{_esc(q)}</code>"
-    )
-    loading_msg = tg_send_message(msg.chat.id, init_text)
-
-    stop_evt = threading.Event()
-    anim_thread = None
-    if loading_msg:
-        anim_thread = threading.Thread(
-            target=live_loading,
-            args=(loading_msg.chat.id, loading_msg.message_id, service_title, q, stop_evt),
-            daemon=True,
-        )
-        anim_thread.start()
-
-    # API'yi sınırlı worker havuzunda başlat; sınırsız yeni thread üretme.
-    api_future = API_EXECUTOR.submit(api_lookup, q, api_kind)
-    try:
-        result = api_future.result(timeout=API_TOTAL_TIMEOUT)
-    except FutureTimeoutError:
-        api_future.cancel()
-        LOGGER.warning("API toplam zaman aşımına ulaştı")
-        result = {"ok": False, "error": "API yanıt süresi doldu; lütfen daha sonra tekrar deneyin."}
-    except Exception:
-        LOGGER.exception("API worker hatası")
-        result = {"ok": False, "error": "API worker hatası"}
-    finally:
-        stop_evt.set()  # animasyonu garanti durdur
-        if anim_thread:
-            anim_thread.join(timeout=2)
-
-    if result.get("ok"):
-        use_query(uid)
-
-    body = format_result(
-        result,
-        TITLES.get(kind, "Sonuç"),
-        service_label=SERVICE_NAMES.get(kind, TITLES.get(kind, "Sorgu")),
-    )
-    body += f"\n\n{status_line(uid)}"
-
-    if loading_msg:
-        edited = tg_edit_message_text(
-            body, loading_msg.chat.id, loading_msg.message_id,
-            reply_markup=search_kb(),
-        )
-        if edited is None:
-            tg_send_message(msg.chat.id, body, reply_markup=search_kb())
-    else:
-        tg_send_message(msg.chat.id, body, reply_markup=search_kb())
-
-    if loading_msg:
-        with _progress_lock:
-            _PROGRESS_LAST_TEXT.pop(
-                (loading_msg.chat.id, loading_msg.message_id),
-                None,
-            )
+    _process_search_query(msg, action, text)
+    return
 
 
 def main():
     init_db()
+    register_bot_commands()
     LOGGER.info(
         "TeleStalkZERO aktif | admin_count=%s api_interval=%.2fs api_concurrency=%s",
         len(ADMIN_IDS), API_MIN_INTERVAL, API_MAX_CONCURRENT,

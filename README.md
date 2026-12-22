@@ -23,3 +23,19 @@ python main.py
 - Telegram long polling kullandığı için tek replica çalıştır.
 
 Ayrıntılı kurulum notları için [`RAILWAY_SETUP.md`](RAILWAY_SETUP.md) dosyasına bak.
+
+## Arama komutları
+
+Her arama türü kendi Telegram komutuyla da başlatılabilir. Komut tek başına
+gönderilirse bot değeri ister; aynı satırda değerle de kullanılabilir:
+
+- `/telefon` veya `/phone`
+- `/telegram` veya `/tg`
+- `/adsoyad` veya `/fio`
+- `/vk`
+- `/plaka` veya `/plate`
+- `/email` veya `/mail`
+
+Komutlar sağlayıcıya ayrı bir endpoint göndermez. OkoPanel V2.2 dokümanındaki
+tekil `GET /one?query=...` akışı kullanılır; seçilen komut yalnızca sorgu
+biçimini ve Telegram'daki servis etiketini belirler.
