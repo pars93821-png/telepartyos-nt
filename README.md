@@ -29,12 +29,20 @@ Ayrıntılı kurulum notları için [`RAILWAY_SETUP.md`](RAILWAY_SETUP.md) dosya
 Her arama türü kendi Telegram komutuyla da başlatılabilir. Komut tek başına
 gönderilirse bot değeri ister; aynı satırda değerle de kullanılabilir:
 
-- `/telefon` veya `/phone`
-- `/telegram` veya `/tg`
-- `/adsoyad` veya `/fio`
-- `/vk`
-- `/plaka` veya `/plate`
-- `/email` veya `/mail`
+- `/id`
+- `/telegram`
+- `/phone`
+- `/fio`
+- `/email`
+- `/vin`
+- `/plate`
+- `/passport`
+- `/snils`
+- `/inn`
+- `/vu`
+- `/address`
+- `/cadastral`
+- `/ip`
 
 Komutlar sağlayıcıya ayrı bir endpoint göndermez. OkoPanel V2.2 dokümanındaki
 tekil `GET /one?query=...` akışı kullanılır; seçilen komut yalnızca sorgu

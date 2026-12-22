@@ -68,9 +68,9 @@ SEARCH_API_KEY = _required_env("SEARCH_API_KEY")
 SEARCH_API_URL = os.environ.get(
     "SEARCH_API_URL", "http://212.80.7.210:20076"
 ).rstrip("/")
-# OkoPanel V2.2'nin dokümante ettiği tekil arama yolu. Eski sağlayıcıya
-# dönmek gerekirse Railway'de SEARCH_API_ENDPOINT=/lookup tanımlanabilir.
-SEARCH_API_ENDPOINT = os.environ.get("SEARCH_API_ENDPOINT", "/one").strip() or "/one"
+# OkoPanel V2.2'nin dokümante ettiği tekil arama yolu. Eski /lookup veya
+# /v1 rotaları kullanılmaz; tüm servisler aynı /one?query=... akışındadır.
+SEARCH_API_ENDPOINT = "/one"
 
 ADMIN_IDS = {
     int(part.strip())
@@ -1277,36 +1277,6 @@ def _lookup_endpoint(url, params, timeout):
     )
 
 
-def _has_result_data(payload):
-    if not isinstance(payload, dict) or not payload.get("ok"):
-        return False
-    data = _response_data(payload)
-    if not isinstance(data, dict):
-        return bool(data)
-    return any(data.get(key) for key in ("main", "bases", "profile_all", "records", "entries"))
-
-
-def _is_ambiguous_telegram_result(payload):
-    """Provider'ın sayıyı telefon sanıp seçim isteyen yanıtını ayırt eder."""
-    if not isinstance(payload, dict):
-        return False
-    data = _response_data(payload)
-    if not isinstance(data, dict):
-        return False
-    main = data.get("main") or {}
-    if isinstance(main, dict):
-        if any("Выберите подходящий вариант" in str(key) for key in main):
-            return True
-        if any("номер телефона" in str(value).lower() for value in main.values()):
-            return True
-    for base in data.get("bases") or []:
-        if isinstance(base, dict) and "Не удалось определить тип запроса" in str(
-            base.get("name") or ""
-        ):
-            return True
-    return False
-
-
 def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT,
                retries: int = API_RETRIES, retry_wait: float = API_BACKOFF_BASE):
     query = (query or "").strip()
@@ -1328,14 +1298,9 @@ def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT
 
     q = query
     # OkoPanel, Telegram kullanıcı adını @ işaretiyle verdiğimizde
-    # meta.kind=telegram döndürür. İşareti kaldırmak sorguyu genel "query"
-    # sınıfına düşürüp sağlayıcının yanlış akış metnini göstermesine neden
-    # oluyordu. Sayısal Telegram ID'lerine @ eklenmez.
-    if kind == "telegram_id":
-        # /telegramid akışı, kullanıcıdan gelen tg123... biçimini aynen
-        # sağlayıcıya taşır; burada başına @ eklemek yanlış olur.
-        q = q.strip().lower()
-    elif kind == "telegram":
+    # meta.kind=telegram döndürür. Sayısal ID'ler ise API tablosundaki
+    # `id` biçimiyle, düz rakam olarak gönderilir.
+    if kind == "telegram":
         q = q.strip()
         if q and not q.startswith("@") and not q.isdigit():
             q = f"@{q}"
@@ -1343,26 +1308,14 @@ def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT
     for attempt in range(1, retries + 2):
         try:
             # OkoPanel V2.2 tüm sorgu türlerini /one üzerinden otomatik
-            # sınıflandırıyor. Servis menüsü yalnızca Telegram mesajındaki
-            # kesin etiketi korur; sağlayıcıya eski /lookup veya /v1 rotasını
-            # dayatmak username sonuçlarını yanlış akışa sokuyordu.
+            # sınıflandırıyor. Servis seçimi yalnızca giriş normalizasyonunu
+            # ve Telegram'da gösterilecek etiketi belirler; API'ye dokümanda
+            # bulunmayan bir `type` veya alternatif endpoint gönderilmez.
             data = _lookup_endpoint(
                 _api_endpoint(SEARCH_API_ENDPOINT),
                 {"query": q},
                 timeout,
             )
-
-            # Sayısal Telegram ID'lerinde /one bazı sürümlerde telefon/ID
-            # seçimi döndürebilir. Varsa eski tipli endpointi yalnızca bu özel
-            # durumda dene; kullanıcı adlarında ikinci istek atma.
-            if kind == "telegram" and q.isdigit() and _is_ambiguous_telegram_result(data):
-                typed = _lookup_endpoint(
-                    _api_endpoint("/v1/lookup"),
-                    {"type": "telegram_id", "query": q},
-                    timeout,
-                )
-                if _has_result_data(typed) or typed.get("_fatal"):
-                    data = typed
 
             API_CIRCUIT.success()
             data.pop("_fatal", None)
@@ -1575,40 +1528,28 @@ def search_kb():
         _btn("✈️ Telegram", "q_telegram", "primary"),
     )
     mk.add(
-        _btn("🆔 Telegram ID", "q_telegram_id", "primary"),
         _btn("📱 Telefon", "q_phone", "primary"),
-    )
-    mk.add(
         _btn("🕵️ Ad Soyad", "q_fio", "success"),
+    )
+    mk.add(
         _btn("📧 Email", "q_email", "success"),
-    )
-    mk.add(
         _btn("🚘 VIN", "q_vin", "danger"),
+    )
+    mk.add(
         _btn("🚗 Plaka", "q_plate", "danger"),
-    )
-    mk.add(
         _btn("📄 Pasaport", "q_passport", "danger"),
+    )
+    mk.add(
         _btn("📄 SNILS", "q_snils", "danger"),
-    )
-    mk.add(
         _btn("🏢 INN", "q_inn", "success"),
+    )
+    mk.add(
         _btn("🪪 Ehliyet", "q_vu", "success"),
-    )
-    mk.add(
         _btn("🏚 Adres", "q_address", "primary"),
+    )
+    mk.add(
         _btn("🏚 Kadastro", "q_cadastral", "primary"),
-    )
-    mk.add(
-        _btn("🌐 IP / Domain", "q_ip", "primary"),
-        _btn("🔵 VK", "q_vk", "success"),
-    )
-    mk.add(
-        _btn("🎵 TikTok", "q_tiktok", "success"),
-        _btn("📸 Instagram", "q_instagram", "success"),
-    )
-    mk.add(
-        _btn("🟠 OK.ru", "q_ok", "success"),
-        _btn("🏷 Etiket", "q_tag", "primary"),
+        _btn("🌐 IP", "q_ip", "primary"),
     )
     mk.add(_btn("💎 Stars ile Hak Al", "get_balance_info", "success"))
     mk.add(_btn("◀️ Geri", "home", "primary"))
@@ -1655,35 +1596,24 @@ def commands_text():
     return (
         "📚 <b>Komutlar ve kullanım örnekleri</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "🕵️ <b>Kimlik / Kişilik</b>\n"
-        "<code>/adsoyad Ivan Ivanov</code> — ad, soyad, kısmi FİO\n"
-        "<code>/id 123456789</code> — sayısal ID\n\n"
-        "📲 <b>İletişim</b>\n"
-        "<code>/telefon 79123456789</code> — telefon\n"
-        "<code>/email example@example.com</code> — email\n\n"
-        "🚘 <b>Ulaşım</b>\n"
-        "<code>/plaka A123BC777</code> — araç plakası\n"
-        "<code>/vin XTA00000000000000</code> — VIN\n\n"
-        "💬 <b>Sosyal ağlar</b>\n"
-        "<code>/vk vk.com/username</code>\n"
-        "<code>/tiktok tiktok.com/@username</code>\n"
-        "<code>/instagram instagram.com/username</code>\n"
-        "<code>/ok ok.ru/profile/123</code>\n\n"
-        "📟 <b>Telegram</b>\n"
-        "<code>/telegram @username</code> — kullanıcı adı\n"
-        "<code>/telegramid tg123456789</code> — Telegram ID\n"
-        "<i>Telegram ID için tg öneki, sayının telefon sanılmasını azaltır.</i>\n\n"
+        "🕵️ <b>Kimlik ve iletişim</b>\n"
+        "<code>/id 123456789</code> — Telegram kimliği\n"
+        "<code>/telegram durov</code> — Telegram takma adı\n"
+        "<code>/phone 79885687177</code> — telefon numarası\n"
+        "<code>/fio Ivanov Ivan Ivanovich</code> — ad soyad\n"
+        "<code>/email mail@example.com</code> — e-posta\n\n"
+        "🚘 <b>Araç</b>\n"
+        "<code>/vin WAUZZZ4G45N123456</code> — araç VIN\n"
+        "<code>/plate A123BC777</code> — araç plakası\n\n"
         "📄 <b>Belgeler</b>\n"
-        "<code>/vu 9901234567</code> — ehliyet\n"
         "<code>/passport 4509123456</code> — pasaport\n"
         "<code>/snils 11223344595</code> — SNILS\n"
-        "<code>/inn 7701234567</code> — INN / şirket\n\n"
-        "🌐 <b>Online izler</b>\n"
-        "<code>/tag meslek şehir</code> — etiket/rehber sorgusu\n"
-        "<code>/ip 8.8.8.8</code> veya <code>/domain example.com</code>\n\n"
-        "🏚 <b>Adres / taşınmaz</b>\n"
-        "<code>/adr Moskova, Lenin 1</code>\n"
-        "<code>/cadastral 77:01:0001001:1234</code>\n\n"
+        "<code>/inn 7701234567</code> — INN\n"
+        "<code>/vu 9901234567</code> — ehliyet\n\n"
+        "🏚 <b>Adres ve konum</b>\n"
+        "<code>/address Moskova, Lenin 1</code> — adres\n"
+        "<code>/cadastral 77:01:0001001:1234</code> — kadastro\n"
+        "<code>/ip 8.8.8.8</code> — IP adresi\n\n"
         "💡 Komutu tek başına yazarsan bot senden değeri ister."
     )
 
@@ -1734,9 +1664,8 @@ def admin_kb():
 # biçimler. Her buton/komut kendi `kind` değerini korur; sağlayıcıya yine tek
 # ve belgelenmiş GET /one?query=... isteği gönderilir.
 PROMPTS = {
-    "id": "🆔 <b>ID Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nTelegram ID veya sayısal ID gönder.\nÖrnek: <code>123456789</code>",
+    "id": "🆔 <b>Telegram Kimliği</b>\n━━━━━━━━━━━━━━━━━━━━━\nSayısal Telegram ID gönder.\nÖrnek: <code>123456789</code>",
     "telegram": "✈️ <b>Telegram Kullanıcı Adı</b>\n━━━━━━━━━━━━━━━━━━━━━\n@kullanıcı adını gönder.\nÖrnek: <code>@username</code>",
-    "telegram_id": "🆔 <b>Telegram ID</b>\n━━━━━━━━━━━━━━━━━━━━━\nID'yi <code>tg</code> önekiyle veya düz sayı olarak gönder.\nÖrnek: <code>tg123456789</code>",
     "phone": "📱 <b>Telefon Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nÜlke koduyla telefon gönder.\nÖrnek: <code>79123456789</code>",
     "fio": "🕵️ <b>Ad Soyad / FİO</b>\n━━━━━━━━━━━━━━━━━━━━━\nTam veya kısmi ad-soyad gönder.\nÖrnek: <code>Ivan Ivanov</code>",
     "email": "📧 <b>Email Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nE-posta adresi gönder.\nÖrnek: <code>example@example.com</code>",
@@ -1748,18 +1677,12 @@ PROMPTS = {
     "vu": "🪪 <b>Ehliyet Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nEhliyet numarasını gönder.\nÖrnek: <code>9901234567</code>",
     "address": "🏚 <b>Adres Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nŞehir ve adres gönder.\nÖrnek: <code>Moskova, Lenin 1</code>",
     "cadastral": "🏚 <b>Kadastro Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nKadastro numarasını gönder.\nÖrnek: <code>77:01:0001001:1234</code>",
-    "ip": "🌐 <b>IP / Domain Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nIP veya alan adı gönder.\nÖrnek: <code>8.8.8.8</code> ya da <code>example.com</code>",
-    "vk": "🔵 <b>VKontakte Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nVK kullanıcı adı, link veya ID gönder.\nÖrnek: <code>vk.com/username</code>",
-    "tiktok": "🎵 <b>TikTok Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nTikTok kullanıcı adı veya link gönder.\nÖrnek: <code>tiktok.com/@username</code>",
-    "instagram": "📸 <b>Instagram Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nInstagram kullanıcı adı veya link gönder.\nÖrnek: <code>instagram.com/username</code>",
-    "ok": "🟠 <b>OK.ru Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nOK.ru profil linki veya ID gönder.\nÖrnek: <code>ok.ru/profile/123</code>",
-    "tag": "🏷 <b>Etiket / Telefon Rehberi</b>\n━━━━━━━━━━━━━━━━━━━━━\nMeslek, şehir veya anahtar kelime gönder.\nÖrnek: <code>doktor Ankara</code>",
+    "ip": "🌐 <b>IP Adresi Sorgusu</b>\n━━━━━━━━━━━━━━━━━━━━━\nIP adresini gönder.\nÖrnek: <code>8.8.8.8</code>",
 }
 
 TITLES = {
     "id": "ID",
     "telegram": "Telegram",
-    "telegram_id": "Telegram ID",
     "phone": "Telefon",
     "fio": "Ad Soyad",
     "email": "Email",
@@ -1771,66 +1694,31 @@ TITLES = {
     "vu": "Ehliyet",
     "address": "Adres",
     "cadastral": "Kadastro",
-    "ip": "IP / Domain",
-    "vk": "VKontakte",
-    "tiktok": "TikTok",
-    "instagram": "Instagram",
-    "ok": "OK.ru",
-    "tag": "Etiket",
+    "ip": "IP",
 }
 
 SERVICE_NAMES = dict(TITLES)
 
-# Buton akışına ek olarak her servis doğrudan Telegram komutuyla da
-# başlatılabilir. Alias'lar aynı işlevi paylaşır; sonuç etiketi seçilen
-# servise göre sabit kalır.
+# Her API tipi kendi Telegram komutuyla da başlatılabilir. Komut adı API
+# dokümanındaki tip ile aynıdır; sonuç etiketi seçilen servise göre sabit kalır.
 SEARCH_COMMANDS = {
     "id": "id",
     "telegram": "telegram",
-    "tg": "telegram",
-    "telegramid": "telegram_id",
-    "tgid": "telegram_id",
-    "telefon": "phone",
     "phone": "phone",
-    "adsoyad": "fio",
     "fio": "fio",
     "email": "email",
-    "eposta": "email",
-    "mail": "email",
     "vin": "vin",
-    "plaka": "plate",
     "plate": "plate",
-    "arac": "plate",
     "passport": "passport",
-    "pasaport": "passport",
     "snils": "snils",
     "inn": "inn",
     "vu": "vu",
-    "ehliyet": "vu",
-    "adres": "address",
     "address": "address",
-    "adr": "address",
     "cadastral": "cadastral",
-    "kadastral": "cadastral",
-    "kadastro": "cadastral",
     "ip": "ip",
-    "domain": "ip",
-    "site": "ip",
-    "vk": "vk",
-    "vkontakte": "vk",
-    "tiktok": "tiktok",
-    "instagram": "instagram",
-    "ok": "ok",
-    "odnoklassniki": "ok",
-    "tag": "tag",
-    "etiket": "tag",
 }
 
-PRIMARY_SEARCH_COMMANDS = (
-    "id", "telegram", "telegramid", "telefon", "adsoyad", "email", "vin",
-    "plaka", "passport", "snils", "inn", "vu", "adres", "cadastral", "ip",
-    "vk", "tiktok", "instagram", "ok", "tag",
-)
+PRIMARY_SEARCH_COMMANDS = tuple(SEARCH_COMMANDS)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1963,51 +1851,29 @@ def _process_search_query(msg, kind, text):
         )
         return
 
-    if kind == "telegram_id":
+    if kind == "id":
         raw_id = text.strip().lower()
         if raw_id.startswith("tg"):
             raw_id = raw_id[2:]
-        raw_id = re.sub(r"[^0-9]", "", raw_id)
-        if not raw_id:
+        if not raw_id.isdigit():
             tg_reply_to(
                 msg,
-                "❌ Telegram ID yalnızca rakamlardan oluşmalı. Örnek: <code>tg123456789</code>",
+                "❌ Telegram ID yalnızca rakamlardan oluşmalı. Örnek: <code>123456789</code>",
                 reply_markup=search_kb(),
             )
             return
-        # OkoPanel biçim tablosu, tg önekini Telegram ID'yi telefon
-        # numarasından ayıran pratik bir giriş biçimi olarak kullanır.
-        api_kind, q = "telegram_id", f"tg{raw_id}"
-    elif kind == "vk":
-        api_kind = None
-        q = text
-        if not re.search(r"vk\.(com|ru)", q, re.I):
-            q = f"vk.com/id{q}" if q.isdigit() else f"vk.com/{q.lstrip('@')}"
-    elif kind == "tiktok":
-        api_kind = None
-        q = text if "tiktok.com" in text.lower() else f"tiktok.com/@{text.lstrip('@')}"
-    elif kind == "instagram":
-        api_kind = None
-        q = text if "instagram.com" in text.lower() else f"instagram.com/{text.lstrip('@')}"
-    elif kind == "ok":
-        api_kind = None
-        q = text if "ok.ru" in text.lower() else f"ok.ru/{text.lstrip('@')}"
-    elif kind == "tag":
-        api_kind = None
-        q = text
+        api_kind, q = "id", raw_id
     elif kind == "plate":
-        clean = re.sub(r"\s+", "", text)
-        if len(clean) >= 11 and re.match(r"^[A-HJ-NPR-Z0-9]+$", clean, re.I):
-            api_kind, q = "vin", clean
-        else:
-            api_kind, q = "plate", text
+        api_kind, q = "plate", text
     elif kind == "telegram":
         if text.isdigit():
-            # Telegram butonuna sayı girildiğinde sağlayıcı bunu telefonla
-            # karıştırabiliyor. Telegram ID akışı, açık tg öneki kullanır.
-            api_kind, q = "telegram_id", f"tg{text}"
-        else:
-            api_kind, q = "telegram", text
+            tg_reply_to(
+                msg,
+                "❌ Bu Telegram kullanıcı adı değil. Sayısal kimlik için <code>/id</code> komutunu kullan.",
+                reply_markup=search_kb(),
+            )
+            return
+        api_kind, q = "telegram", text
     elif kind == "phone":
         api_kind = "phone"
         # Doküman telefonları ülke koduyla yalnızca rakam olarak örnekliyor;
@@ -2020,8 +1886,8 @@ def _process_search_query(msg, kind, text):
         q = text.lower()
     else:
         api_kind, q = (kind if kind in {
-            "phone", "fio", "email", "vin", "passport", "snils", "inn",
-            "vu", "address", "cadastral", "ip",
+            "id", "telegram", "phone", "fio", "email", "vin", "plate",
+            "passport", "snils", "inn", "vu", "address", "cadastral", "ip",
         } else None), text
 
     if not q:
@@ -2259,26 +2125,20 @@ def cmd_direct_search(msg):
 def register_bot_commands():
     """Telegram'ın komut menüsünde arama türlerini ayrı gösterir."""
     descriptions = {
-        "id": "Sayısal ID sorgusu",
-        "telegram": "Telegram kullanıcı adı",
-        "telegramid": "Telegram ID sorgusu",
-        "telefon": "Telefon sorgusu",
-        "adsoyad": "Ad soyad sorgusu",
+        "id": "Telegram kimliği",
+        "telegram": "Telegram takma adı",
+        "phone": "Telefon numarası",
+        "fio": "Ad soyad",
         "email": "Email sorgusu",
         "vin": "VIN sorgusu",
-        "plaka": "Plaka sorgusu",
+        "plate": "Araç plakası",
         "passport": "Pasaport sorgusu",
         "snils": "SNILS sorgusu",
         "inn": "INN sorgusu",
         "vu": "Ehliyet sorgusu",
-        "adr": "Adres sorgusu",
+        "address": "Adres sorgusu",
         "cadastral": "Kadastro sorgusu",
-        "ip": "IP veya domain sorgusu",
-        "vk": "VKontakte sorgusu",
-        "tiktok": "TikTok sorgusu",
-        "instagram": "Instagram sorgusu",
-        "ok": "OK.ru sorgusu",
-        "tag": "Etiket/rehber sorgusu",
+        "ip": "IP adresi sorgusu",
     }
     commands = [
         types.BotCommand("start", "Başlangıç menüsü"),
