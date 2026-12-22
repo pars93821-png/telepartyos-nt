@@ -66,8 +66,11 @@ BOT_TOKEN = _required_env("BOT_TOKEN")
 SEARCH_API_KEY = _required_env("SEARCH_API_KEY")
 
 SEARCH_API_URL = os.environ.get(
-    "SEARCH_API_URL", "http://de-bots2.h1cloud.net:25143"
+    "SEARCH_API_URL", "http://212.80.7.210:20076"
 ).rstrip("/")
+# OkoPanel V2.2'nin dokümante ettiği tekil arama yolu. Eski sağlayıcıya
+# dönmek gerekirse Railway'de SEARCH_API_ENDPOINT=/lookup tanımlanabilir.
+SEARCH_API_ENDPOINT = os.environ.get("SEARCH_API_ENDPOINT", "/one").strip() or "/one"
 
 ADMIN_IDS = {
     int(part.strip())
@@ -967,23 +970,90 @@ def _decode_api_response(response):
 def _is_pending(payload):
     if not isinstance(payload, dict):
         return False
-    meta = payload.get("meta") or {}
-    status = str(payload.get("status") or meta.get("status") or "").lower()
-    return status in {"pending", "queued", "processing", "running", "in_progress"}
+
+    containers = [payload, payload.get("meta"), payload.get("data")]
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        status = str(container.get("status") or "").lower()
+        if status in {"pending", "queued", "processing", "running", "in_progress"}:
+            return True
+    return False
+
+
+def _response_data(payload):
+    """Yeni panelin data/result sarmalayıcılarını tek veri alanına indirger."""
+    if not isinstance(payload, dict):
+        return {}
+
+    data = payload.get("data")
+    if isinstance(data, dict):
+        nested = data.get("result")
+        if isinstance(nested, (dict, list)) and not any(
+            key in data for key in ("main", "bases", "profile_all", "records", "entries")
+        ):
+            return nested
+        return data
+    if isinstance(data, list):
+        return data
+
+    result = payload.get("result")
+    if isinstance(result, (dict, list)):
+        return result
+    return {}
+
+
+def _api_endpoint(path):
+    """Sağlayıcı yolunu, taban URL'yi bozmadan oluşturur."""
+    path = str(path or "").strip()
+    if path.startswith("http://") or path.startswith("https://"):
+        return path
+    return urljoin(f"{SEARCH_API_URL.rstrip('/')}/", path.lstrip("/"))
+
+
+def _poll_again_in(payload, default=None):
+    if default is None:
+        default = API_POLL_INTERVAL
+    if not isinstance(payload, dict):
+        return default
+    for container in (payload.get("meta"), payload.get("data")):
+        if not isinstance(container, dict):
+            continue
+        raw = container.get("poll_again_in")
+        try:
+            return max(1.0, min(15.0, float(raw)))
+        except (TypeError, ValueError):
+            continue
+    return default
 
 
 def _poll_url(payload):
+    if not isinstance(payload, dict):
+        return None
+
     meta = payload.get("meta") or {}
-    poll = meta.get("poll") or meta.get("poll_url")
-    request_id = meta.get("request_id")
+    response_data = payload.get("data") or {}
+    containers = (meta, response_data, payload)
+    poll = None
+    for container in containers:
+        if isinstance(container, dict):
+            poll = container.get("poll") or container.get("poll_url")
+            if poll:
+                break
+
+    request_id = None
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        request_id = container.get("request_id") or container.get("id")
+        if request_id:
+            break
     if not poll and request_id:
-        poll = f"/result/{request_id}"
+        poll = f"/result/{quote(str(request_id), safe='')}"
     if not poll:
         return None
     poll = str(poll)
-    if poll.startswith("http://") or poll.startswith("https://"):
-        return poll
-    return urljoin(f"{SEARCH_API_URL.rstrip('/')}/", poll.lstrip("/"))
+    return _api_endpoint(poll)
 
 
 def _resolve_pending(payload):
@@ -1000,11 +1070,7 @@ def _resolve_pending(payload):
 
     LOGGER.info("API sonucu pending; result polling başlıyor (maks %.0fs)", API_POLL_MAX_WAIT)
 
-    meta = payload.get("meta") or {}
-    try:
-        next_wait = max(1.0, float(meta.get("poll_again_in", API_POLL_INTERVAL)))
-    except (TypeError, ValueError):
-        next_wait = API_POLL_INTERVAL
+    next_wait = _poll_again_in(payload)
 
     deadline = time.monotonic() + API_POLL_MAX_WAIT
     transient_errors = 0
@@ -1025,14 +1091,7 @@ def _resolve_pending(payload):
                 LOGGER.info("API result polling tamamlandı")
                 return result
             transient_errors = 0
-            poll_meta = result.get("meta") or {}
-            try:
-                next_wait = max(
-                    1.0,
-                    min(15.0, float(poll_meta.get("poll_again_in", API_POLL_INTERVAL))),
-                )
-            except (TypeError, ValueError):
-                next_wait = API_POLL_INTERVAL
+            next_wait = _poll_again_in(result)
         except RetryableAPIError as exc:
             transient_errors += 1
             LOGGER.warning(
@@ -1096,15 +1155,19 @@ def _lookup_endpoint(url, params, timeout):
 def _has_result_data(payload):
     if not isinstance(payload, dict) or not payload.get("ok"):
         return False
-    data = payload.get("data") or {}
-    return any(data.get(key) for key in ("main", "bases", "profile_all"))
+    data = _response_data(payload)
+    if not isinstance(data, dict):
+        return bool(data)
+    return any(data.get(key) for key in ("main", "bases", "profile_all", "records", "entries"))
 
 
 def _is_ambiguous_telegram_result(payload):
     """Provider'ın sayıyı telefon sanıp seçim isteyen yanıtını ayırt eder."""
     if not isinstance(payload, dict):
         return False
-    data = payload.get("data") or {}
+    data = _response_data(payload)
+    if not isinstance(data, dict):
+        return False
     main = data.get("main") or {}
     if isinstance(main, dict):
         if any("Выберите подходящий вариант" in str(key) for key in main):
@@ -1139,107 +1202,36 @@ def api_lookup(query: str, kind: str | None = None, timeout: float = API_TIMEOUT
     retries = max(0, min(4, int(retries)))
 
     q = query
-    if kind == "telegram" and not q.startswith("@") and not q.isdigit():
-        q = "@" + q.lstrip("@")
+    # OkoPanel dokümanındaki Telegram örneği kullanıcı adını @ olmadan
+    # gönderiyor. Menüden gelen @ işaretini yalnızca sağlayıcıya giderken
+    # kaldırıyoruz; böylece eski /lookup akışındaki yanlış sınıflandırma
+    # mesajı yeni endpoint'e taşınmıyor.
+    if kind == "telegram":
+        q = q.lstrip("@")
 
     for attempt in range(1, retries + 2):
         try:
-            if kind is None:
-                data = _lookup_endpoint(
-                    f"{SEARCH_API_URL}/lookup", {"query": q}, timeout
-                )
-            elif kind == "telegram":
-                # Telegram için kullanıcının verdiği çalışan curl akışı
-                # birincil kaynaktır: /lookup?query=@username.
-                # Provider bu endpointte geçici 500 verirse typed v1 akışına
-                # düş; böylece tek bozuk backend yolu sorguyu kilitlemez.
-                data = None
-                last_retryable = None
-                # Sayısal Telegram ID'leri legacy otomatik sınıflandırıcıya
-                # gönderilirse telefon numarası gibi yorumlanabiliyor. Bu
-                # durumda yalnızca açık Telegram ID rotalarını kullan.
-                if q.isdigit():
-                    telegram_candidates = (
-                        (
-                            "v1-telegram-id",
-                            f"{SEARCH_API_URL}/v1/lookup",
-                            {"type": "telegram_id", "query": q},
-                        ),
-                        (
-                            "v1-telegram-at-id",
-                            f"{SEARCH_API_URL}/v1/lookup",
-                            {"type": "telegram", "query": f"@{q}"},
-                        ),
-                    )
-                else:
-                    telegram_candidates = (
-                        (
-                            "legacy",
-                            f"{SEARCH_API_URL}/lookup",
-                            {"query": q},
-                        ),
-                        (
-                            "v1",
-                            f"{SEARCH_API_URL}/v1/lookup",
-                            {"type": kind, "query": q},
-                        ),
-                    )
-                for endpoint_name, endpoint_url, endpoint_params in telegram_candidates:
-                    try:
-                        candidate = _lookup_endpoint(
-                            endpoint_url, endpoint_params, timeout
-                        )
-                    except RetryableAPIError as exc:
-                        last_retryable = exc
-                        LOGGER.warning(
-                            "Telegram %s endpoint geçici hata: %s",
-                            endpoint_name,
-                            str(exc)[:180],
-                        )
-                        continue
+            # OkoPanel V2.2 tüm sorgu türlerini /one üzerinden otomatik
+            # sınıflandırıyor. Servis menüsü yalnızca Telegram mesajındaki
+            # kesin etiketi korur; sağlayıcıya eski /lookup veya /v1 rotasını
+            # dayatmak username sonuçlarını yanlış akışa sokuyordu.
+            data = _lookup_endpoint(
+                _api_endpoint(SEARCH_API_ENDPOINT),
+                {"query": q},
+                timeout,
+            )
 
-                    data = candidate
-                    is_ambiguous_id = q.isdigit() and _is_ambiguous_telegram_result(
-                        candidate
-                    )
-                    if candidate.get("_fatal") or (
-                        _has_result_data(candidate) and not is_ambiguous_id
-                    ):
-                        if endpoint_name != "legacy":
-                            LOGGER.info("Telegram v1 fallback başarıyla sonuçlandı")
-                        break
-                    if is_ambiguous_id:
-                        LOGGER.warning(
-                            "Telegram %s endpoint ID'yi otomatik sınıflandırdı; fallback deneniyor",
-                            endpoint_name,
-                        )
-                    LOGGER.warning(
-                        "Telegram %s endpoint veri döndürmedi; fallback deneniyor",
-                        endpoint_name,
-                    )
-
-                if data is None:
-                    if last_retryable:
-                        raise last_retryable
-                    data = {
-                        "ok": False,
-                        "error": "Telegram arama sağlayıcısı sonuç döndürmedi.",
-                    }
-            else:
-                data = _lookup_endpoint(
-                    f"{SEARCH_API_URL}/v1/lookup",
-                    {"type": kind, "query": q},
+            # Sayısal Telegram ID'lerinde /one bazı sürümlerde telefon/ID
+            # seçimi döndürebilir. Varsa eski tipli endpointi yalnızca bu özel
+            # durumda dene; kullanıcı adlarında ikinci istek atma.
+            if kind == "telegram" and q.isdigit() and _is_ambiguous_telegram_result(data):
+                typed = _lookup_endpoint(
+                    _api_endpoint("/v1/lookup"),
+                    {"type": "telegram_id", "query": q},
                     timeout,
                 )
-                has_data = _has_result_data(data)
-                # Eski endpoint yalnızca yeni endpoint boş dönerse denenir;
-                # her sorguda iki istek atıp API'yi gereksiz zorlamaz.
-                if not has_data and not data.get("_fatal"):
-                    data = _lookup_endpoint(
-                        f"{SEARCH_API_URL}/lookup",
-                        {"query": query},
-                        timeout,
-                    )
+                if _has_result_data(typed) or typed.get("_fatal"):
+                    data = typed
 
             API_CIRCUIT.success()
             data.pop("_fatal", None)
@@ -1298,9 +1290,18 @@ def format_result(payload: dict, title: str = "Sonuç", service_label: str | Non
     if not payload.get("ok", True) and payload.get("error"):
         return f"❌ <b>Hata:</b> {_esc(payload.get('error'))}"
 
-    data = payload.get("data") or {}
+    data = _response_data(payload)
+    if not isinstance(data, dict):
+        data = {"records": data} if data else {}
     meta = payload.get("meta") or {}
-    msg = payload.get("message") or ""
+    if not isinstance(meta, dict):
+        meta = {}
+    raw_data = payload.get("data")
+    if isinstance(raw_data, dict):
+        for key in ("query", "kind", "duration_ms"):
+            if key not in meta and raw_data.get(key) is not None:
+                meta[key] = raw_data[key]
+    msg = payload.get("message") or data.get("message") or ""
 
     lines = [f"🔎 <b>{_esc(title)}</b>", "━━━━━━━━━━━━━━━━━━━━━"]
     if meta.get("query"):

@@ -16,7 +16,8 @@ Railway servisinin **Variables** bölümüne aşağıdakileri ekle:
 ```text
 BOT_TOKEN=<yeni Telegram bot tokenı>
 SEARCH_API_KEY=<yeni arama API keyi>
-SEARCH_API_URL=http://de-bots2.h1cloud.net:25143
+SEARCH_API_URL=http://212.80.7.210:20076
+SEARCH_API_ENDPOINT=/one
 ADMIN_IDS=8573809926
 BOT_USERNAME=TeleStalkZERO_bot
 CONTACT_ADMIN=@hackledin
